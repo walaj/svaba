@@ -31,7 +31,174 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+- **`svaba postprocess --sv-maxlod X` (default 8).** SV (non-INDEL) PASS rows
+  with `maxlod < X` are left out of `.bps.sorted.dedup.pass[.somatic].txt.gz`.
+  The SV scoring paths have had no evidence floor since the read-count gates
+  (LOWSPLITSMALL, NODISC, LOWSUPPORT) were removed in c0ffadb, so weak SVs
+  flooded the pass files. The rows keep `PASS` in `bps.txt.gz` and
+  `.sorted.dedup` (it is a tunable call-set threshold, not a filter flag), and
+  postprocess always prints the cutoff in use. `svaba refilter --sv-maxlod`
+  and `svaba tovcf --sv-maxlod` take the same flag (default 8), so the SV VCF
+  holds the same SVs as the pass file; with `--include-nonpass` tovcf writes
+  the held-out SVs with the new `FILTER=LOWSVLOD`. GIAB HG008 (V0.6 draft): F1 0.51 → 0.77, false
+  positives 373 → 51, 2 truth SVs lost; 10,917-SV simulation recall
+  93.1% → 92.9%.
+- **Mobile-element insertion (MEI) recognition.** An L1/Alu/SVA insertion's
+  junction contigs pair a unique insertion-site flank with element sequence
+  that BWA can only place on one of the element's many reference copies
+  (MAPQ ~0), so svaba reported it as a translocation to a random copy and
+  vetoed it (LOWMAPQ / BLACKLIST / COMPETEDISC); only 3' transductions passed,
+  as BNDs to the source. Now each contig fragment is matched against built-in
+  L1HS / AluY / SVA_F consensus sequences (`tracks/mobile_elements.fa`, a 13-mer
+  colinear-chain index; `--me-fasta FILE` replaces the set, `--no-mei` turns it
+  off). A junction between a unique anchor and an element fragment that is
+  *not* confidently placed (MAPQ < 20, and not within 1 Mb of the anchor --
+  otherwise it is an ordinary SV ending in a reference repeat) is scored on
+  the anchor alone (new `score_mei`: the element side's MAPQ / NM / AS /
+  match length / blacklist are not gated). Junction rows at one site are
+  grouped into an insertion event, with 3' transductions (partnered, orphan,
+  and from non-reference source elements) attached by their shared site and
+  source, and read support is pooled per sample across the event's junctions
+  before the LOD model runs. A single-alignment contig whose soft clip is
+  element sequence (BWA did not place it at all) now yields a single-breakend
+  row (`pos1 == pos2`, element side virtual) scored the same way. Three
+  checks keep SVs whose partner lies in a reference repeat from being
+  relabelled as insertions: the element sequence also present within 3 kb of
+  the anchor in the reference; discordant mates mapping confidently (mean
+  MAPQ >= 30) at the element-side placement; and a confidently placed distant
+  junction at the site whose partner is not just downstream of a reference L1
+  3' end (so not a partnered transduction) -- that event is dissolved unless
+  one of its junctions carries a poly-A tail. `svaba tovcf` writes each event as one
+  `<INS:ME:LINE1|ALU|SVA>` record (`<INS:ME>` for orphan transductions) with
+  `SVLEN`, `MEINFO=NAME,START,END,POLARITY`, `POLYA`, `TSDLEN`, `TRANSDUCTION`
+  and `EVENT` (`--always-bnd` keeps the old BND pairs). MEI simulation
+  (`test/run_mei_test.sh`, 56 somatic + 11 germline insertions aligned to the
+  full genome): somatic recall 12/56 → 52/56, no germline insertion called
+  somatic, no false positives, every `<INS:ME>` record of the right family and
+  polarity; main test suite calls unchanged.
+
+### Changed (breaking)
+- **`svaba tovcf` now requires `-G/--reference-genome`** (a faidx-indexed
+  FASTA). SV REF bases come from it, because records are now left-shifted
+  through microhomology and symbolic `<DUP>`/`<INV>` POS can be a padding
+  base svaba does not store. The path is also written to `##reference=`.
+- **SV VCF coordinates follow the Manta convention.** With microhomology of
+  length h a junction has h+1 equivalent placements; svaba reports a `+`
+  breakend at its right-most and a `-` breakend at its left-most. tovcf now
+  emits the placement whose first coordinate is left-most, plus
+  `CIPOS`/`CIEND` (new INFO keys, Number=2) for the slide range: `CIPOS=0,h`;
+  `CIEND=0,h` for `<DEL>`/`<DUP>` (END moves with POS) and `-h,0` for `<INV>`
+  (END moves the other way). BND pairs: b1 left-most with `CIPOS=0,h`, the
+  mate at the coupled position with `0,h` (opposite strands) or `-h,0` (same
+  strands). bps.txt.gz positions are unchanged.
+- **`svaba refilter` writes the same files as `svaba run` + `svaba
+  postprocess`**: `ID.bps.txt.gz` plus `.sorted`, `.sorted.dedup`,
+  `.sorted.dedup.pass`, `.sorted.dedup.pass.somatic` (the postprocess bps
+  sort/dedup/filter code, not a copy). It no longer writes the legacy
+  `ID.svaba[.unfiltered].germline.{sv,indel}.vcf`; run `svaba tovcf` on the
+  `.sorted.dedup` file as for a fresh run. It refuses an `-a` that would
+  overwrite its input, and rejects unknown options.
+- **Indel per-sample block gains a trailing `CN` field** (bps and indel VCF
+  FORMAT): reads with an indel CIGAR within 4 bp of the call. The normal's CN
+  feeds the somatic veto, so refilter needs it.
+- **`bps.txt.gz` v8: two new trailing core columns `me_info`, `me_event`**
+  (cols 59-60, mobile-element insertion annotation, `.` when none).
+  `me_info` = `FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE` (e.g.
+  `L1/L1HS/5243-5390/+/0/2`; `TD/<source>/1-<len>/./<polyA>/<side>` for a
+  transduction junction), `SIDE` = the breakend that is element / source
+  sequence (1 or 2) or 3 when the element is the inserted sequence between two
+  anchored ends. `me_event` groups the rows of one insertion. Older files still
+  parse; refilter re-scores MEI rows from `me_info`.
+- **`bps.txt.gz` v7: two new trailing core columns `matchlen1`, `matchlen2`**
+  (cols 57-58, per-end contig-alignment match length). Readers that locate the
+  sample block by its `t`/`n` prefix (refilter, tovcf, `docs/bps_explorer.html`)
+  handle both layouts; older files still parse.
+
+### Changed
+- **fermi-lite error correction: ~23% less CPU, identical output.**
+  `fml_correct_core` sized BFC's k-mer hash with a 20-bit partition prefix
+  (`l_pre`), i.e. ~1M mostly empty partitions per call -- per local
+  assembly. For k <= 35 the prefix is now capped at 12 bits (the 2k-bit key
+  is still kept whole). 10,917-SV simulation, 16 threads: `svaba run` wall
+  39:42 -> 32:31, CPU 37,655 -> 30,705 s (sys time halved), peak RSS
+  7.3 -> 6.7 GB; calls, VCFs and contigs byte-identical (`SeqLib/fermi-lite/bfc.c`).
+
+### Fixed
+- **`discordant.txt.gz` varied between identical runs.** The same discordant
+  cluster (same id) is often formed by several 25 kb windows. Each worker
+  thread collected its windows' clusters in a map keyed by id until a memory
+  flush, so a duplicated cluster was written once when its windows happened to
+  share a thread's batch and once per thread otherwise -- and when the copies'
+  read counts differed, which one survived depended on order. Calls were never
+  affected (each window scores against its own clusters), but the file, and
+  the join from a bps `disc_cluster` id to it, changed run to run. `svaba run`
+  now writes every window's clusters, and `svaba postprocess` sorts the file
+  and keeps one row per cluster id (most reads, ties by line), so it is
+  byte-identical across runs and `-p`. New test check G7.
+- **DUPREADS vetoed real one-sided junctions.** The gate counts distinct
+  split-read start positions, using `Position()`; reads crossing a junction
+  whose far side does not map (an MEI, or any junction into unplaceable
+  sequence) are all soft-clipped there, so every read with its clip on the
+  left started at the junction and the call looked like one duplicated
+  molecule. It now uses each read's unclipped 5' end (strand-aware, as
+  duplicate marking does).
+- **`svaba postprocess` bps dedup dropped true calls.** Per duplicate
+  breakpoint pair it kept the row with the *lowest somlod* regardless of
+  confidence, so a filtered copy of the same junction from a neighbouring
+  assembly window (BLACKLIST, LOWMAPQ, …, or an `NA` somlod, which parsed to
+  −1e30) displaced the PASS somatic copy. The winner is now PASS first, then
+  highest maxlod, then lowest somlod. On the 10,917-SV simulation this
+  recovers 54 true events (recall 92.4% → 92.8%, precision unchanged).
+- **Indel junction kmer taken from the wrong place on flipped contigs.**
+  `junctionKmer()` converted the indel's contig position to assembly-native
+  orientation, but an indel's `seq` is the BAM/genome-forward contig, so on
+  flipped contigs the "junction" kmer (bps col 53) was ordinary reference
+  sequence ~tens of bp away. The somatic-safety kmer net then counted plain
+  reference reads in the normal as alt support (`KC` > 0) and flipped true
+  somatic indels to germline. Indel `jxn_kmer`/`KC` values change; SVs are
+  unaffected. Simulation chr1–3: small-indel recall 94.8% → 95.3%.
+- **Near-indel normal veto narrowed.** Normal reads counted as "nearby"
+  evidence (`CN`) for an indel now must carry the same kind of indel (D vs I)
+  of length ±1 bp within ±4 bp, instead of any indel of any length. Small
+  effect in practice (+1 indel on simulation chr1–3), but it removes a path
+  by which unrelated homopolymer slippage in the normal could veto a call.
+- **Per-thread contig buffer back to 250** (`THREAD_CONTIG_LIMIT`, was 5,000
+  since 2025-06). Workers hold contigs plus their reads and r2c records until
+  the limit, so RSS climbed through the run (chr1 at `-p 24`: 9.6 → 14.1 GiB;
+  with 250 it stays flat at ~9.7 GiB). Output is identical.
+- **`svaba postprocess` contigs BAM was left unsorted and unindexed** on
+  machines with less than `threads × -m` of RAM: samtools sort allocates its
+  whole buffer up front (default 2G × 24 threads = 48 GB) and failed with
+  "couldn't allocate memory for bam_mem". `-m` is now capped so all
+  concurrent sort threads fit in half of MemAvailable (logged when capped).
+- **Symbolic `<DEL>`/`<DUP>`/`<INV>` POS, END and SVLEN** were the raw
+  breakends: DEL END was the first retained base (|SVLEN| one too large), DUP
+  and `--` INV POS was the first affected base instead of the padding base
+  before it, and microhomology (matched by both contig fragments) shrank DELs
+  and grew DUPs by its length. POS is now the padding base and END the last
+  affected base of the left-most placement, so |SVLEN| = END - POS is the event
+  size (for INV, the size at that placement).
+- **`FORMAT/PL` header** declared `Number=.,Type=Float`; now
+  `Number=G,Type=Integer` (bcftools no longer warns).
+- **`svaba refilter` did not reproduce run verdicts.** The contig sequence and
+  per-end matchlen are not in `bps.txt.gz`, so re-scoring tripped TOOSHORT on
+  assembly-only calls and LOWICSUPPORT on inter-chromosomal ASDIS calls. The
+  scorer now uses the `ctglen` column when the sequence is absent and reads
+  the new `matchlen1/2` columns (an older file without them skips the matchlen
+  gates). The bps `somatic` value `NOTSET` (BLACKLIST rows) now round-trips
+  instead of becoming `0`.
+- **Indel LOD scored a different alt count than it printed.** Cigar-supported
+  reads were added after the per-sample alt was computed, so LO used the
+  split-read count while AD printed max(split, cigar). alt is now recomputed
+  after the CIGAR scan (LO can only rise; on the test suite 14 of ~330
+  indels moved, no verdict changed).
+- **refilter now applies the run's post-scoring somatic veto** (a somatic
+  indel at a germline PASS indel's site is not somatic).
+- **VCF `SOMATIC` flag** now requires the bps verdict (`somatic` = 1) as well
+  as `SOMLOD >= --somlod`. A hard somatic veto prints as `0` in bps.txt.gz, so
+  the old `!= FAILED` test could not see it after a round trip and re-flagged
+  vetoed calls with a high SOMLOD.
 
 ## [2.5.0] - 2026-08-18
 

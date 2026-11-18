@@ -2,8 +2,12 @@
 //
 // The goal here is to avoid re-running assembly when the user only wants to
 // tweak filtering thresholds. We read bps.txt.gz line-by-line, reconstruct
-// BreakPoint objects via BreakPoint(line, sc*), rescore, redump, and
-// regenerate the VCFs. The `dbsnp` column is round-tripped verbatim from
+// BreakPoint objects via BreakPoint(line, sc*), rescore, redump, and then
+// run the same bps sort/dedup/filter that `svaba postprocess` runs, so the
+// outputs are the files a fresh `svaba run` + `svaba postprocess` would give:
+//   ${ID}.bps.txt.gz, .bps.sorted.txt.gz, .bps.sorted.dedup.txt.gz,
+//   .bps.sorted.dedup.pass.txt.gz, .bps.sorted.dedup.pass.somatic.txt.gz
+// VCFs come from `svaba tovcf` on the .sorted.dedup file, as for a run. The `dbsnp` column is round-tripped verbatim from
 // the dump; DBSnp re-querying has been sunset.
 //
 // Requirements on the input file:
@@ -29,6 +33,8 @@
 #include <sstream>
 #include <iostream>
 #include <memory>
+#include <unordered_set>
+#include <vector>
 
 #include "gzstream.h"
 #include "SeqLib/BamReader.h"
@@ -40,6 +46,7 @@
 #include "SvabaOptions.h"
 #include "SvabaOutputWriter.h"
 #include "SvabaSharedConfig.h"
+#include "SvabaPostprocess.h"
 
 
 namespace opt {
@@ -62,6 +69,9 @@ namespace opt {
   // Assumed mean read length when the dump lacks it. modelSelection uses this
   // for per-read error scaling; in practice most short-read BAMs are 101-151.
   static int readlen = 150;
+
+  // SV maxlod floor for the .pass bps files (as `svaba postprocess --sv-maxlod`).
+  static double sv_maxlod = kDefaultSvMaxlod;
 }
 
 enum {
@@ -69,11 +79,12 @@ enum {
   OPT_LOD_DB,
   OPT_LOD_SOMATIC,
   OPT_LOD_SOMATIC_DB,
-  OPT_READLEN
+  OPT_READLEN,
+  OPT_SV_MAXLOD
 };
 
 
-static const char* shortopts = "hi:a:v:G:b:";
+static const char* shortopts = "hi:a:v:b:";
 static const struct option longopts[] = {
   { "help",                    no_argument,       NULL, 'h' },
   { "input-bps",               required_argument, NULL, 'i' },
@@ -85,6 +96,7 @@ static const struct option longopts[] = {
   { "lod-somatic",             required_argument, NULL, OPT_LOD_SOMATIC },
   { "lod-somatic-dbsnp",       required_argument, NULL, OPT_LOD_SOMATIC_DB },
   { "readlen",                 required_argument, NULL, OPT_READLEN },
+  { "sv-maxlod",               required_argument, NULL, OPT_SV_MAXLOD },
   { NULL, 0, NULL, 0 }
 };
 
@@ -93,6 +105,9 @@ static const char *BP_USAGE_MESSAGE =
 "  Description: re-run LOD/PASS filtering against an existing bps.txt.gz\n"
 "  without re-doing assembly. Samples, coverage, split counts, contig\n"
 "  coordinates, and local-alignment flags are read back from the dump.\n"
+"  Writes the same bps files as `svaba run` + `svaba postprocess`\n"
+"  (ID.bps.txt.gz, .sorted, .sorted.dedup, .sorted.dedup.pass,\n"
+"  .sorted.dedup.pass.somatic); make VCFs with `svaba tovcf`.\n"
 "\n"
 "  General options\n"
 "  -v, --verbose                Verbosity level (0-4). Default: 1\n"
@@ -107,6 +122,7 @@ static const char *BP_USAGE_MESSAGE =
 "      --lod-somatic            LOD for SOMATIC. [0.0]\n"
 "      --lod-somatic-dbsnp      LOD for SOMATIC at DBSnp sites. [2.0]\n"
 "      --readlen                Assumed read length when dump lacks it. [150]\n"
+"      --sv-maxlod              maxlod cutoff for SVs in the .pass files. [8, recommended]\n"
 "\n";
 
 // parse the command line options
@@ -129,6 +145,8 @@ static void parseBreakOptions(int argc, char** argv) {
       case OPT_LOD_SOMATIC:     arg >> opt::lod_somatic;    break;
       case OPT_LOD_SOMATIC_DB:  arg >> opt::lod_somatic_db; break;
       case OPT_READLEN:         arg >> opt::readlen;        break;
+      case OPT_SV_MAXLOD:       arg >> opt::sv_maxlod;      break;
+      default:                  die = true;                 break;
     }
   }
 
@@ -138,6 +156,16 @@ static void parseBreakOptions(int argc, char** argv) {
   }
   if (opt::bam.empty()) {
     std::cerr << "ERROR: --bam is required (for the sequence header)\n";
+    die = true;
+  }
+
+  // The output is ${ID}.bps.txt.gz; refuse to overwrite the input while
+  // reading it (e.g. `-i run.bps.txt.gz -a run`).
+  if (!opt::input_file.empty() &&
+      (opt::input_file == opt::analysis_id + ".bps.txt.gz" ||
+       opt::input_file == "./" + opt::analysis_id + ".bps.txt.gz")) {
+    std::cerr << "ERROR: output " << opt::analysis_id << ".bps.txt.gz would "
+              << "overwrite the input; pick a different -a\n";
     die = true;
   }
 
@@ -167,7 +195,8 @@ void runRefilterBreakpoints(int argc, char** argv) {
               << "    LOD cutoff (non-REF):           " << opt::lod << std::endl
               << "    LOD cutoff (non-REF, at DBSNP): " << opt::lod_db << std::endl
               << "    LOD somatic cutoff:             " << opt::lod_somatic << std::endl
-              << "    LOD somatic cutoff (at DBSNP):  " << opt::lod_somatic_db << std::endl;
+              << "    LOD somatic cutoff (at DBSNP):  " << opt::lod_somatic_db << std::endl
+              << "    SV maxlod cutoff (pass files):  " << opt::sv_maxlod << std::endl;
   }
 
   if (!SeqLib::read_access_test(opt::input_file)) {
@@ -287,12 +316,6 @@ void runRefilterBreakpoints(int argc, char** argv) {
   // (DBSnp filtering has been sunset — refilter no longer supports it. The
   // `dbsnp` column in bps.txt.gz is round-tripped verbatim from the dump.)
 
-  // VCF header (minimal)
-  VCFHeader vheader;
-  vheader.filedate  = svabaUtils::fileDateString();
-  vheader.source    = "svaba refilter";
-  vheader.reference = "";
-
   // Open the rewritten bps file and write its header. We re-emit the current
   // BreakPoint::header() layout so downstream tooling always sees the
   // newest column set (the reader above was backward-compatible with the
@@ -309,6 +332,9 @@ void runRefilterBreakpoints(int argc, char** argv) {
   size_t line_count = 0;
   size_t parse_errors = 0;
   std::string line;
+  // Rescored breakpoints are held until every row is scored: the live run's
+  // normal-hash somatic veto (SvabaRegionProcessor) looks across all calls.
+  std::vector<std::unique_ptr<BreakPoint>> scored;
   while (std::getline(infile, line)) {
     if (line.empty()) continue;
     if (line[0] == '#') continue;  // defensive
@@ -360,9 +386,30 @@ void runRefilterBreakpoints(int argc, char** argv) {
     // toFileString() needs the BAM header to render chromosome names;
     // read-tracking is no longer a per-call toggle (supporting-read qnames
     // are stored or stripped elsewhere in the write path).
-    os_bps << bp->toFileString(hdr) << "\n";
+    scored.push_back(std::move(bp));
     ++line_count;
   }
+
+  // Same post-scoring step as SvabaRegionProcessor: a somatic indel whose
+  // breakend (+/-1bp) coincides with a non-somatic PASS indel is not somatic.
+  // The live run does this per assembly region; here it spans the whole file,
+  // which is the same set except for a germline and a somatic call at one
+  // site that were found in different regions.
+  {
+    std::unordered_set<std::string> norm_hash;
+    for (auto& bp : scored)
+      if (bp->somatic != SomaticState::SOMATIC_LOD && bp->confidence == "PASS")
+        for (const auto& h : bp->getBreakEndHashes())
+          norm_hash.insert(h);
+    for (auto& bp : scored) {
+      if (bp->somatic != SomaticState::SOMATIC_LOD) continue;
+      for (const auto& h : bp->getBreakEndHashes())
+        if (norm_hash.count(h)) { bp->somatic = SomaticState::FAILED; break; }
+    }
+  }
+
+  for (auto& bp : scored)
+    os_bps << bp->toFileString(hdr) << "\n";
   os_bps.close();
 
   if (opt::verbose > 0) {
@@ -371,30 +418,13 @@ void runRefilterBreakpoints(int argc, char** argv) {
               << (parse_errors == 1 ? "" : "s") << ")" << std::endl;
   }
 
-  // ---- regenerate VCFs from the refiltered bps ----
-  if (SeqLib::read_access_test(new_bps_file)) {
+  // ---- sort / dedup / filter: identical to `svaba postprocess` phase 3 ----
+  sortDedupFilterBpsFiles(opt::analysis_id, opt::verbose, opt::sv_maxlod);
 
-    if (opt::verbose > 0)
-      std::cerr << "...making the primary VCFs (unfiltered and filtered) from file "
-                << new_bps_file << std::endl;
-
-    VCFFile snowvcf(new_bps_file, opt::analysis_id, sc, vheader, true,
-                    opt::verbose > 0);
-
-    const bool onefile = (allele_names.size() == 1);
-
-    std::string basename = opt::analysis_id + ".svaba.unfiltered.";
-    snowvcf.include_nonpass = true;
-    snowvcf.writeIndels(basename, false, onefile, hdr);
-    snowvcf.writeSVs   (basename, false, onefile, hdr);
-
-    basename = opt::analysis_id + ".svaba.";
-    snowvcf.include_nonpass = false;
-    snowvcf.writeIndels(basename, false, onefile, hdr);
-    snowvcf.writeSVs   (basename, false, onefile, hdr);
-
-  } else {
-    std::cerr << "Failed to make VCF. Could not find rewritten bps file "
-              << new_bps_file << std::endl;
+  if (opt::verbose > 0) {
+    std::cerr << "...refilter done. Convert to VCF with:\n"
+              << "    svaba tovcf -i " << opt::analysis_id
+              << ".bps.sorted.dedup.txt.gz -b " << opt::bam
+              << " -G <reference.fa> -a " << opt::analysis_id << "\n";
   }
 }

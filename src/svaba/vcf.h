@@ -20,6 +20,7 @@
 //   `writeIndels / writeSVs(basename, zip, onefile, bam_header)` +
 //   `include_nonpass`.
 
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -30,6 +31,7 @@
 
 #include "SeqLib/BamHeader.h"
 #include "SeqLib/GenomicRegion.h"
+#include "SeqLib/RefGenome.h"
 
 #include "BreakPoint.h"
 #include "SvabaSharedConfig.h"
@@ -95,6 +97,7 @@ struct VCFHeader {
   FormatMap      formatmap;
   SampleMap      samplemap;
   ContigFieldMap contigfieldmap;
+  std::map<std::string, std::string> altmap;   // ##ALT lines (symbolic alleles)
 
   friend std::ostream& operator<<(std::ostream& out, const VCFHeader& v);
 
@@ -105,6 +108,7 @@ struct VCFHeader {
                       std::string type,  std::string description);
   void addSampleField(std::string field);
   void addContigField(std::string id, int len);
+  void addAltField   (std::string id, std::string description);
 };
 
 // ---------------------------------------------------------------------------
@@ -132,11 +136,41 @@ struct VCFEntry {
   bool        symbolic_rep  = false;
   std::string symbolic_kind;  // "DEL" / "DUP" / "INV" when symbolic_rep is true
 
+  // Emitted VCF coordinates (1-based), set by the single-file writer via
+  // set_sv_coords() before toFileString(). Manta convention: the event is
+  // placed at its left-most equivalent position (microhomology of length h
+  // lets a junction slide h bases) and CIPOS/CIEND give the slide range.
+  //   BND:      sym_pos = this breakend, mate_pos = the mate's (coupled)
+  //   symbolic: sym_pos = POS (padding base), sym_end = END
+  // sym_ref is the reference base at sym_pos. coords_set=false (legacy
+  // writers) falls back to the raw breakend positions.
+  bool        coords_set = false;
+  int         sym_pos  = 0;
+  int         sym_end  = 0;
+  int         mate_pos = 0;
+  std::string sym_ref;
+  int         cipos_lo = 0, cipos_hi = 0;   // CIPOS (emitted when h > 0)
+  int         ciend_lo = 0, ciend_hi = 0;   // CIEND (symbolic only)
+
   // Somlod cutoff for stamping the INFO/SOMATIC flag. A record gets the
   // flag iff bp->LO_s >= somatic_threshold AND bp->somatic != FAILED.
   // Writers set this per-entry from VCFFile::somatic_threshold before
   // calling toFileString(); default 1.0 matches the tovcf default.
   double      somatic_threshold = 1.0;
+
+  // Set by writeSvsSingleFile for a PASS SV whose maxlod is under
+  // VCFFile::sv_maxlod (only reached with --include-nonpass): FILTER is
+  // written as LOWSVLOD instead of bp->confidence.
+  bool        below_sv_maxlod = false;
+
+  // SvABA v8: one symbolic <INS:ME:...> record per mobile-element insertion
+  // (bps me_event), built by writeSvsSingleFile from the event's best row.
+  // symbolic_rep is also set (symbolic_kind = "INS:ME:LINE1" etc.); mei_chr
+  // is the insertion site's chromosome and mei_info holds the INS-specific
+  // INFO keys (SVLEN, MEINFO, TSDLEN, POLYA, EVENT, IMPRECISE).
+  bool        mei_rep = false;
+  int         mei_chr = -1;
+  std::vector<std::pair<std::string, std::string>> mei_info;
 
   std::string getRefString() const;
   std::string getAltString(const SeqLib::BamHeader& header) const;
@@ -227,6 +261,19 @@ struct VCFFile {
   // is the recommended somatic-call gate; lower it to be permissive,
   // raise it to be stricter.
   double   somatic_threshold = 1.0;
+
+  // SV (non-INDEL) maxlod floor, as `svaba postprocess --sv-maxlod`: PASS
+  // SVs below it are dropped from the SV VCF, or written with FILTER
+  // LOWSVLOD under include_nonpass. Default -inf keeps run_svaba/refilter
+  // unchanged; `svaba tovcf` sets it (default kDefaultSvMaxlod = 8).
+  double   sv_maxlod = -std::numeric_limits<double>::infinity();
+
+  // Reference FASTA (faidx-indexed), set by `svaba tovcf -G`. Needed for
+  // the REF base of every SV record: left-shifting through microhomology and
+  // the padding base of <DUP>/<INV --> move POS off the breakends svaba
+  // stores bases for. When null the single-file writer emits raw breakend
+  // positions with no CIPOS/CIEND.
+  const SeqLib::RefGenome* ref_genome = nullptr;
 
   VCFHeader indel_header;
   VCFHeader sv_header;

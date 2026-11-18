@@ -147,6 +147,7 @@ src/svaba/SvabaRead.cpp
 src/svaba/SvabaOptions.cpp
 src/svaba/SvabaLogger.cpp
 src/svaba/SvabaFileLoader.cpp
+src/svaba/MobileElement.cpp
 
 src/SGA/SuffixTools/STCommon.cpp
 src/SGA/SuffixTools/Occurrence.cpp

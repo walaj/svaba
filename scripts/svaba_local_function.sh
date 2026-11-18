@@ -234,7 +234,17 @@ Column numbers are 1-indexed (awk $1 == chr1).
                               exists (DSCRD-only clusters, imprecise
                               BPs, or contigs too short to fit the
                               window).
-  54+  per-sample blocks      FORMAT: GT:AD:DP:SR:DR:GQ:PL:LO:LO_n
+  54   disc_cluster           v5 — discordant-cluster id ("." if none)
+  55   repeat_anno            v6 — --annotation labels, "b1|b2"
+  56   poly_a                 v6 — longest poly-A/T run in insert
+  57   matchlen1              v7 — contig-alignment match length, side 1
+  58   matchlen2              v7 — contig-alignment match length, side 2
+  59   me_info                v8 — mobile-element insertion annotation,
+                              FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE
+                              (TD/<source>/1-<len>/./<polyA>/<side> for a
+                              3' transduction junction; "." if none)
+  60   me_event               v8 — id shared by one insertion's rows
+  61+  per-sample blocks      FORMAT: GT:AD:DP:SR:DR:GQ:PL:LO:LO_n
                               (one block per BAM, order from the header row)
 EOF
 }

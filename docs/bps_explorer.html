@@ -403,7 +403,14 @@ const V5=["disc_cluster"];
 // of the --annotation track as "b1labels|b2labels" ("." when no track/overlap);
 // poly_a is the longest poly-A/T run in the inserted sequence (MEI signal).
 const V6=["repeat_anno","poly_a"];
-const NUM=new Set(["pos1","pos2","span","split","alt_count","cov","cigar","cigar_near","dmq1","dmq2","dcn","dct","mapq1","mapq2","nm1","nm2","as1","as2","sub1","sub2","naln","qual","secondary","somlod","maxlod","cpos1","cpos2","lmatch","rmatch","scov1","scov2","ctglen","poly_a"]);
+// SvABA2 v7: +2 trailing core columns. Per-end contig-alignment match length
+// (read back by `svaba refilter` for its matchlen / AS-fraction gates).
+const V7=["matchlen1","matchlen2"];
+// SvABA v8: +2 trailing core columns. Mobile-element insertion annotation:
+// me_info "FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE" and the me_event id that
+// groups the junction rows of one insertion ("." when none).
+const V8=["me_info","me_event"];
+const NUM=new Set(["pos1","pos2","span","split","alt_count","cov","cigar","cigar_near","dmq1","dmq2","dcn","dct","mapq1","mapq2","nm1","nm2","as1","as2","sub1","sub2","naln","qual","secondary","somlod","maxlod","cpos1","cpos2","lmatch","rmatch","scov1","scov2","ctglen","poly_a","matchlen1","matchlen2"]);
 
 const TCOLS=[
   // bp_id pinned to the leftmost column — it's the primary join key back
@@ -888,8 +895,12 @@ function ingest(text,name){
   const V4_N  = V3_N  + V4.length;          // 53
   const V5_N  = V4_N  + V5.length;          // 54
   const V6_N  = V5_N  + V6.length;          // 56
+  const V7_N  = V6_N  + V7.length;          // 58
+  const V8_N  = V7_N  + V8.length;          // 60
   let coreCols;
-  if      (cc >= V6_N) { cc = V6_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4).concat(V5).concat(V6); }
+  if      (cc >= V8_N) { cc = V8_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4).concat(V5).concat(V6).concat(V7).concat(V8); }
+  else if (cc >= V7_N) { cc = V7_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4).concat(V5).concat(V6).concat(V7); }
+  else if (cc >= V6_N) { cc = V6_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4).concat(V5).concat(V6); }
   else if (cc >= V5_N) { cc = V5_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4).concat(V5); }
   else if (cc >= V4_N) { cc = V4_N; coreCols = LEGACY.concat(V2).concat(V3).concat(V4); }
   else if (cc >= V3_N) { cc = V3_N; coreCols = LEGACY.concat(V2).concat(V3); }

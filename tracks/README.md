@@ -134,3 +134,16 @@ Put the new `.bed` file in this directory, then re-run
 tolerates any well-formed 3-column BED. If the new file has a 4th
 column with per-interval labels, those get preserved in the merged
 output's label column.
+
+## `mobile_elements.fa` — built-in mobile-element consensus sequences
+
+Source of truth for svaba's built-in MEI recognition set
+(`src/svaba/MobileElementConsensus.h` is generated from it with
+`python3 scripts/gen_me_consensus.py`; `svaba run --me-fasta FILE` replaces the
+set at run time). Sense strand, terminal poly-A removed.
+
+| name | length | provenance |
+|---|---|---|
+| L1HS | 6019 | majority consensus of the 306 full-length (> 6 kb) hg38 L1HS copies in `hg38.rmsk.bed.gz`: `minimap2 -ax asm10` onto the chr22:28663284-28669315 copy, then `samtools consensus -a --show-ins yes --show-del no -m simple -c 0.5 -d 20` |
+| AluY | 281 | Dfam DF000000002.4 (CC0) |
+| SVA_F | 1364 | Dfam DF000001072.4 (CC0), the one `N` set to `A` |

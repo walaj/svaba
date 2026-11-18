@@ -55,7 +55,12 @@ public:
   std::vector<AlignedContig>                 master_alc;
   BamRecordPtrVector                         master_contigs;
   BreakPointPtrVector                        m_bps;
-  DiscordantClusterMap                       m_disc;
+  // every window's clusters, as produced (NOT deduplicated by id here: the
+  // same cluster is often formed by several windows, and which of them share
+  // one thread's batch between flushes depends on scheduling -- a map here
+  // made discordant.txt.gz nondeterministic). `svaba postprocess` keeps one
+  // row per cluster id.
+  std::vector<DiscordantCluster>             m_disc;
   //size_t                                     m_bamreads_count = 0;
   //size_t                                     m_disc_reads     = 0;
   //SeqLib::GRC                                badd; // bad regions

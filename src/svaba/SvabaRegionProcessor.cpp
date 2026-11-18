@@ -1,4 +1,5 @@
 #include "SvabaRegionProcessor.h"
+#include "MobileElement.h"
 
 extern "C" {
 #include "fml.h"
@@ -559,7 +560,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   unit.st.dc_cluster_count = dmap.size();
   
   // add the discordant clusters to the svabathreadunit for writing later
-  unit.m_disc.insert(dmap.begin(), dmap.end());
+  for (const auto& [_, dc] : dmap) unit.m_disc.push_back(dc);
 
   // for dumping all reads (weird BAM and/or discordant BAM)
   if (sc.opts.dump_weird_reads || sc.opts.dump_discordant_reads) {
@@ -1498,6 +1499,254 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   // "local" assembly window
   for (auto& i : bp_glob)
     i->setLocal(region);
+
+  // add discordant reads (before the MEI grouping, which uses them)
+  for (auto& i : bp_glob) {
+    i->CombineWithDiscordantClusterMap(dmap);
+  }
+
+  // SvABA v8: group mobile-element junction rows into insertion events. Rows
+  // whose anchor (insertion-site) breakends lie within kMeiSiteSlop bp of each
+  // other are one insertion (its 5' and 3' junctions straddle a target-site
+  // duplication of ~5-30 bp, plus any fully assembled row). Deterministic id
+  // from the left-most anchor position. Off entirely with --no-mei.
+  if (sc.me_index) {
+    constexpr int kMeiSiteSlop = 60;
+    // A junction whose "element" sequence is also right next to the anchor in
+    // the reference is an ordinary SV inside a reference repeat (e.g. a
+    // deletion ending in an L1 whose element-side fragment BWA happened to
+    // place on another copy), not an insertion. Test: >= 80% of the element
+    // segment's 25-mers (period > 6) occur within +-3 kb of the anchor, either
+    // strand. An inserted young element near an older reference copy of its
+    // family shares far fewer (~5-10% divergence leaves < 30% of 25-mers).
+    {
+      constexpr int kWin = 3000, kK = 25;
+      auto lowc = [](std::string_view s) {
+        for (int p = 1; p <= 6; ++p) {
+          bool per = true;
+          for (size_t j = 0; j + p < s.size(); ++j) if (s[j] != s[j + p]) { per = false; break; }
+          if (per) return true;
+        }
+        return false;
+      };
+      for (auto& i : bp_glob) {
+        if (i->me_side != 1 && i->me_side != 2) continue;
+        if (i->me_seq.size() < static_cast<size_t>(kK) + 5) continue;
+        const auto& a = i->meAnchor().gr;
+        std::string win;
+        try {
+          win = unit.ref_genome->QueryRegion(sc.header.IDtoName(a.chr),
+                                             std::max(0, a.pos1 - kWin), a.pos1 + kWin);
+        } catch (const std::exception&) { continue; }
+        for (auto& c : win) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        std::string rwin = win; SeqLib::rcomplement(rwin);
+        std::unordered_set<std::string_view> ks;
+        for (const std::string* w : {&win, &rwin})
+          for (size_t j = 0; j + kK <= w->size(); ++j) ks.insert(std::string_view(*w).substr(j, kK));
+        std::string q = i->me_seq;
+        for (auto& c : q) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int n = 0, hit = 0;
+        for (size_t j = 0; j + kK <= q.size(); ++j) {
+          const std::string_view k = std::string_view(q).substr(j, kK);
+          if (lowc(k)) continue;
+          ++n;
+          hit += ks.count(k) > 0;
+        }
+        if (n >= 5 && hit >= 0.8 * n) { i->me_side = 0; i->me_info.clear(); i->me_tentative = false; }
+      }
+    }
+
+    // Discordant pairs whose mates map confidently (mean MAPQ >= 30) at the
+    // element-side placement mean that placement is a real locus: an ordinary
+    // SV whose partner is a reference repeat copy. An inserted element's mates
+    // scatter over the genome's copies at MAPQ ~0 (and are usually never looked
+    // up: mean MAPQ -1). Measured: HG008 PASS MEI rows <= 16, MEI-sim SVA 25
+    // (few young SVA copies); sim SVs into reference L1s 7 / 23 / 37. 30 keeps
+    // every real insertion seen so far and catches only the clearest SV.
+    constexpr int kMeDiscMapq = 30;
+    for (auto& i : bp_glob) {
+      if (i->me_side != 1 && i->me_side != 2) continue;
+      if (i->dc.tcount + i->dc.ncount <= 0) continue;
+      const GenomicRegion& e = (i->me_side == 1 ? i->b1 : i->b2).gr;
+      GenomicRegion r1 = i->dc.m_reg1, r2 = i->dc.m_reg2;
+      r1.Pad(100); r2.Pad(100);
+      const bool in1 = r1.GetOverlap(e) > 0, in2 = r2.GetOverlap(e) > 0;
+      if (in1 == in2) continue;   // ambiguous (both regions near the element side)
+      if ((in1 ? i->dc.mapq1 : i->dc.mapq2) >= kMeDiscMapq) {
+        i->me_side = 0; i->me_info.clear(); i->me_tentative = false;
+      }
+    }
+
+    // tentative element junctions (element side confidently placed) survive
+    // only next to an unambiguous one; otherwise they are ordinary SVs that
+    // break inside a reference repeat copy
+    std::vector<const BreakPoint*> firm;
+    for (auto& i : bp_glob) if (i->me_side && !i->me_tentative) firm.push_back(i.get());
+    for (auto& i : bp_glob) {
+      if (!i->me_side || !i->me_tentative) continue;
+      const auto& a = i->meAnchor().gr;
+      bool keep = false;
+      for (const auto* f : firm) {
+        const auto& g = f->meAnchor().gr;
+        if (g.chr == a.chr && std::abs(g.pos1 - a.pos1) <= kMeiSiteSlop) { keep = true; break; }
+      }
+      if (keep) i->me_tentative = false;
+      else { i->me_side = 0; i->me_info.clear(); }
+    }
+    std::vector<BreakPoint*> me;
+    for (auto& i : bp_glob) if (i->me_side) me.push_back(i.get());
+    std::sort(me.begin(), me.end(), [](const BreakPoint* a, const BreakPoint* b) {
+      const auto& x = a->meAnchor().gr; const auto& y = b->meAnchor().gr;
+      return std::tie(x.chr, x.pos1, a->cname, a->me_info) < std::tie(y.chr, y.pos1, b->cname, b->me_info);
+    });
+    std::string ev;
+    int last_chr = -1, last_pos = 0;
+    for (auto* b : me) {
+      const auto& g = b->meAnchor().gr;
+      if (g.chr != last_chr || g.pos1 - last_pos > kMeiSiteSlop)
+        ev = "mei_" + sc.header.IDtoName(g.chr) + "_" + std::to_string(g.pos1 + 1);
+      b->me_event = ev;
+      last_chr = g.chr; last_pos = g.pos1;
+    }
+
+    // 3' transductions: the insert carries unique DNA from downstream of a
+    // source element, so that junction aligns uniquely (both ends MAPQ 60)
+    // and looks like a translocation to the source. A distant-partner row
+    // joins an insertion when
+    //  (a) one breakend sits at an element junction's site (partnered: the
+    //      5' junction is element, the 3' junction is source flank + poly-A), or
+    //  (b) two such rows share a site (opposite strands, a TSD apart) and their
+    //      partners lie within kTdSrcSlop of each other with opposite strands,
+    //      one of them with a poly-A insert (orphan: no element sequence left).
+    // The site is the breakend pair that overlaps by a TSD (P+ - P- in
+    // [-10, 60]); the source pair spans the transduced segment.
+    constexpr int kTdMinDist = 5000, kTdSrcSlop = 5000, kTdMinPolyA = 8;
+    auto td_candidate = [&](const BreakPoint* b) {
+      if (b->me_side || !b->me_event.empty()) return false;
+      if (b->svtype != SVType::ASSMB && b->svtype != SVType::ASDIS &&
+          b->svtype != SVType::TSI_LOCAL && b->svtype != SVType::TSI_GLOBAL) return false;
+      if (b->b1.gr.chr < 0 || b->b2.gr.chr < 0) return false;
+      // transduced DNA is unique, so the source end is placed too (the pair
+      // test in (b) and the site test in (a) tighten this)
+      if (std::max(b->b1.mapq, b->b2.mapq) < 30 || std::min(b->b1.mapq, b->b2.mapq) < 1) return false;
+      return b->b1.gr.chr != b->b2.gr.chr || std::abs(b->b1.gr.pos1 - b->b2.gr.pos1) >= kTdMinDist;
+    };
+    auto ins_polya = [](const BreakPoint* b) {
+      return std::max(svaba::MobileElementIndex::polyARunAtEnd(b->insertion, true),
+                      svaba::MobileElementIndex::polyARunAtEnd(b->insertion, false));
+    };
+    auto src_name = [&](const BreakEnd& s) {
+      return sc.header.IDtoName(s.gr.chr) + "_" + std::to_string(s.gr.pos1 + 1);
+    };
+    // A partnered transduction's source end lies just downstream of the source
+    // L1's 3' end: scan +-15 kb of reference around it for an L1 3' end (hit
+    // ending within 30 bp of the consensus end) whose sense direction points
+    // at the source end. Same test tovcf uses to size the transduction.
+    auto l1_3prime_upstream = [&](const BreakEnd& s) {
+      constexpr int kWin = 15000, kStep = 150, kQ = 300;
+      const int p = s.gr.pos1, lo = std::max(0, p - kWin);
+      std::string seq;
+      try {
+        seq = unit.ref_genome->QueryRegion(sc.header.IDtoName(s.gr.chr), lo, p + kWin);
+      } catch (const std::exception&) { return false; }
+      for (auto& c : seq) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      const auto& ix = *sc.me_index;
+      for (int off = 0; off + kQ <= static_cast<int>(seq.size()); off += kStep) {
+        const auto h = ix.query(std::string_view(seq).substr(off, kQ));
+        if (!h.ok() || ix.family(h.elem) != "L1") continue;
+        if (h.c_end < ix.length(h.elem) - 30) continue;   // not the element's 3' end
+        const int end3 = h.rev ? lo + off + h.q_start : lo + off + h.q_end - 1;
+        const int len = h.rev ? end3 - p : p - end3;      // source end downstream
+        if (len > 0 && len <= kWin) return true;
+      }
+      return false;
+    };
+    // (a) partnered: attach to an existing element event at the same site. A
+    // confidently placed distant row at an element site whose partner is NOT
+    // downstream of a reference L1 is the real junction of an ordinary SV; the
+    // element rows there are that SV's partner seen through a repeat copy, so
+    // the event is dissolved (unless a genuine transduction also joined it).
+    std::unordered_set<std::string> sv_sites, td_events;
+    for (auto& i : bp_glob) {
+      BreakPoint* b = i.get();
+      if (!td_candidate(b) || std::min(b->b1.mapq, b->b2.mapq) < 30) continue;
+      for (int side = 1; side <= 2 && b->me_event.empty(); ++side) {
+        const auto& g = (side == 1 ? b->b1 : b->b2).gr;
+        for (const auto* m : me) {
+          const auto& a = m->meAnchor().gr;
+          if (a.chr == g.chr && std::abs(a.pos1 - g.pos1) <= kMeiSiteSlop) {
+            const BreakEnd& src = side == 1 ? b->b2 : b->b1;
+            if (l1_3prime_upstream(src)) {
+              b->setTransduction(3 - side, src_name(src), 0, ins_polya(b));
+              b->me_event = m->me_event;
+              td_events.insert(m->me_event);
+            } else {
+              sv_sites.insert(m->me_event);
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (!sv_sites.empty()) {
+      // ... except where a junction carries a poly-A tail (>= 10): a 3'
+      // insertion junction, which a partner seen through a repeat copy is not
+      for (const auto* m : me) {
+        const auto sl = m->me_info.rfind('/');
+        const auto sp = sl == std::string::npos ? sl : m->me_info.rfind('/', sl - 1);
+        if (sp != std::string::npos && std::atoi(m->me_info.c_str() + sp + 1) >= 10)
+          sv_sites.erase(m->me_event);
+      }
+      for (auto& i : bp_glob) {
+        if (i->me_event.empty() || !sv_sites.count(i->me_event) || td_events.count(i->me_event))
+          continue;
+        i->me_side = 0; i->me_info.clear(); i->me_tentative = false; i->me_event.clear();
+      }
+      me.erase(std::remove_if(me.begin(), me.end(),
+                              [](const BreakPoint* b) { return b->me_side == 0; }), me.end());
+    }
+    // (b) orphan: two rows sharing a site and a source
+    std::vector<BreakPoint*> td;
+    for (auto& i : bp_glob) if (td_candidate(i.get())) td.push_back(i.get());
+    for (size_t x = 0; x < td.size(); ++x) {
+      for (size_t y = x + 1; y < td.size(); ++y) {
+        BreakPoint* P = td[x]; BreakPoint* Q = td[y];
+        if (!P->me_event.empty() || !Q->me_event.empty()) continue;
+        if (std::max(ins_polya(P), ins_polya(Q)) < kTdMinPolyA) continue;
+        int best_sp = -1, best_sq = -1, best_tsd = 1 << 30;
+        for (int sp = 1; sp <= 2; ++sp)
+          for (int sq = 1; sq <= 2; ++sq) {
+            const BreakEnd& ps = sp == 1 ? P->b1 : P->b2;   // site ends
+            const BreakEnd& qs = sq == 1 ? Q->b1 : Q->b2;
+            const BreakEnd& pr = sp == 1 ? P->b2 : P->b1;   // source ends
+            const BreakEnd& qr = sq == 1 ? Q->b2 : Q->b1;
+            if (ps.gr.chr != qs.gr.chr || ps.gr.strand == qs.gr.strand) continue;
+            // site ends confidently placed; at least one source end too
+            if (ps.mapq < 30 || qs.mapq < 30 || std::max(pr.mapq, qr.mapq) < 30) continue;
+            if (pr.gr.chr != qr.gr.chr || pr.gr.strand == qr.gr.strand) continue;
+            if (std::abs(pr.gr.pos1 - qr.gr.pos1) > kTdSrcSlop) continue;
+            const int pplus  = ps.gr.strand == '+' ? ps.gr.pos1 : qs.gr.pos1;
+            const int pminus = ps.gr.strand == '+' ? qs.gr.pos1 : ps.gr.pos1;
+            const int tsd = pplus - pminus;
+            if (tsd < -10 || tsd > 60) continue;
+            if (std::abs(tsd) < best_tsd) { best_tsd = std::abs(tsd); best_sp = sp; best_sq = sq; }
+          }
+        if (best_sp < 0) continue;
+        const BreakEnd& ps = best_sp == 1 ? P->b1 : P->b2;
+        const BreakEnd& qs = best_sq == 1 ? Q->b1 : Q->b2;
+        const BreakEnd& pr = best_sp == 1 ? P->b2 : P->b1;
+        const BreakEnd& qr = best_sq == 1 ? Q->b2 : Q->b1;
+        const int lo = std::min(pr.gr.pos1, qr.gr.pos1), hi = std::max(pr.gr.pos1, qr.gr.pos1);
+        const std::string src = sc.header.IDtoName(pr.gr.chr) + "_" + std::to_string(lo + 1) +
+                                "-" + std::to_string(hi + 1);
+        const std::string id = "mei_" + sc.header.IDtoName(ps.gr.chr) + "_" +
+                               std::to_string(std::min(ps.gr.pos1, qs.gr.pos1) + 1);
+        P->setTransduction(3 - best_sp, src, hi - lo + 1, ins_polya(P));
+        Q->setTransduction(3 - best_sq, src, hi - lo + 1, ins_polya(Q));
+        P->me_event = Q->me_event = id;
+      }
+    }
+  }
   
   //if (dbsnp_filter && opt::dbsnp.length()) {
   //  WRITELOG("...DBSNP filtering", opt::verbose > 1, false);
@@ -1511,18 +1760,12 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 
     // remove anything in a high-repeat blacklist
     for (const auto& [_, walker] : unit.walkers) {
-      if (walker->local_blacklist.CountOverlaps(i->b1.gr) ||
-	  walker->local_blacklist.CountOverlaps(i->b2.gr))
+      if ((i->me_side != 1 && walker->local_blacklist.CountOverlaps(i->b1.gr)) ||
+	  (i->me_side != 2 && walker->local_blacklist.CountOverlaps(i->b2.gr)))
 	i->confidence = "BLACKLIST";
     }
   }
 
-  // add discordant reads
-  for (auto& i : bp_glob) {
-    i->CombineWithDiscordantClusterMap(dmap);
-  }
-
-  
   // if (region.pos1 == 4287501) {
   //   for (const auto& bbb : bp_glob) {
   //     std::cout << " BPGLOB " << bbb->printSimple(sc.header) << std::endl;
@@ -1642,6 +1885,24 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
                     << " excluded_pool=" << walker->excluded_reads.size()
                     << " unique_kmer_reads=" << hits.size());
       }
+    }
+  }
+
+  // SvABA v8: an insertion is one allele, and a read crossing either of its
+  // junctions supports it. Pool split support per sample across the rows of
+  // each me_event (5' junction, 3' junction, any fully assembled row) so each
+  // row is scored on the event's evidence -- a 1 kb L1 at 40x typically has
+  // only 4-8 reads per junction, but twice that per event. Applies to the
+  // normal too, which only makes germline insertions look more germline.
+  {
+    std::map<std::string, std::vector<BreakPoint*>> ev;
+    for (auto& i : bp_glob)
+      if (!i->me_event.empty()) ev[i->me_event].push_back(i.get());
+    for (auto& [_, rows] : ev) {
+      if (rows.size() < 2) continue;
+      std::map<std::string, std::unordered_set<std::string>> pooled;
+      for (auto* b : rows) b->poolSupportInto(pooled);
+      for (auto* b : rows) b->setPooledSupport(pooled);
     }
   }
 

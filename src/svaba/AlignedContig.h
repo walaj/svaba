@@ -55,10 +55,15 @@ class AlignedContig {
   // SvabaRegionProcessor distant-read recovery: a multi-fragment contig with a
   // far-away fragment is a large-SV candidate whose distant-end reads may never
   // have been collected (no discordant reads → no mate-region lookup).
+  // Element fragments of MEI junctions are skipped: their placement is an
+  // arbitrary reference copy, and recovering reads there pulls in every
+  // element / poly-A read in a high-copy pile-up as false (normal) support.
   std::vector<SeqLib::GenomicRegion> getFragmentGenomicRegions() const {
     std::vector<SeqLib::GenomicRegion> v;
     v.reserve(m_frag_v.size());
-    for (const auto& f : m_frag_v) {
+    for (size_t i = 0; i < m_frag_v.size(); ++i) {
+      const auto& f = m_frag_v[i];
+      if (i < m_frag_is_me.size() && m_frag_is_me[i]) continue;
       if (!f.m_align) continue;
       SeqLib::GenomicRegion gr = f.m_align->AsGenomicRegion();
       if (!gr.IsEmpty()) v.push_back(gr);
@@ -94,6 +99,7 @@ class AlignedContig {
   
   // Set the breakpoints on the reference by combining multi-mapped contigs
   void setMultiMapBreakPairs();
+  void annotateMobileElements();
   
   //! return the contig sequence as it came off the assembler
   //std::string getSequence() const; 
@@ -184,6 +190,9 @@ class AlignedContig {
   //std::vector<BreakPoint> m_global_bp_secondaries;  // store the single spanning BreakPoing for this contig e
 
   std::string m_seq; // sequence of contig as it came off of assembler
+
+  // SvABA v8: per-fragment "is mobile-element sequence" (annotateMobileElements)
+  std::vector<char> m_frag_is_me;
   
   std::vector<DiscordantCluster> m_dc; // collection of all discordant clusters that map to same location as this contig
 

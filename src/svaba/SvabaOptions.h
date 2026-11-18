@@ -201,7 +201,12 @@ inline constexpr int DEFAULT_ISIZE_THRESHOLD  = 2000;
 
 // from run_svaba
 inline constexpr std::size_t THREAD_READ_LIMIT      = 20'000;
-inline constexpr int         THREAD_CONTIG_LIMIT    =   5'000;
+// Each worker buffers its contigs (with their supporting reads, r2c records
+// and breakpoints) until either limit is hit, then writes and frees them.
+// Peak RSS therefore scales with threads × this buffer. 250 is the
+// pre-2025 value; 5'000 (2025-06) made RSS climb ~4.5 GB over a chr1 run at
+// -p 24 (whole-genome peak ~15 GB vs ~10 GB) with identical output.
+inline constexpr int         THREAD_CONTIG_LIMIT    =     250;
 
 // from svabaAssemblerEngine
 inline constexpr std::size_t MAX_OVERLAPS_PER_ASSEMBLY = 20'000;
@@ -418,6 +423,12 @@ class SvabaOptions {
   // SegDup / custom). Each breakend is overlap-annotated into the bps
   // `repeat_anno` column. Repeatable. Does NOT filter calls.
   std::vector<std::string> annotationFile;
+  // mobile-element insertion (MEI) recognition: contig segments are matched to
+  // L1/Alu/SVA consensus sequences (built in, or --me-fasta) and annotated in
+  // the bps me_info / me_event columns; element-side MAPQ is then not held
+  // against the call. --no-mei turns recognition off entirely.
+  std::string meFasta;
+  bool noMei = false;
   std::string germlineSvFile;
   std::string dbsnpVcf;
 

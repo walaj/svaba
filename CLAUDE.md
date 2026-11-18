@@ -26,7 +26,18 @@ Top-level layout:
 - `R/`, `docs/`, `tracks/` — downstream analysis/visualization helpers. The
   HTML viewer suite now lives in `docs/` (it used to be `viewer/`; see the
   "Viewer suite" section).
-- `tests/`, `example_data/` — test fixtures.
+- `test/` — end-to-end regression suite (`test/run_tests.sh`, ~8-20 min):
+  deterministic stdlib-Python simulation of a 60 Mb tumor/normal genome with
+  ~560 known events → BWA → six svaba invocations → `check_outputs.py`
+  (bps schema, postprocess subsets, exact-breakpoint recall/orientation/
+  homology/insert vs truth, VCF validity, determinism across `-p`, refilter,
+  `--dump-reads`, `--annotation`, tumor-only, `-k`/`--blacklist`). Golden
+  digests in `test/golden.json`; confirmed-but-unfixed bugs are listed in
+  `test/known_issues.json` (reported XFAIL). See `test/README.md` — notably
+  the breakpoint conventions it pins (INDEL rows left-normalized with deletion
+  `pos2` = last deleted base; SV rows at contig-fragment alignment ends, homology
+  double-covered). After an intentional output change:
+  `UPDATE_GOLDEN=1 SKIP_SIM=1 test/run_tests.sh`.
 - `sim/` — self-contained SV simulator (truth set + simulated WGS BAMs for
   benchmarking; see `sim/README.md`). Only the code is tracked; all generated
   outputs (donor genomes, reads, BAMs, `truth.*`) are gitignored via the
@@ -211,7 +222,8 @@ asymmetry to keep in mind: **only `score_indel` has a LOD-based gate**
 `max_lod < cutoff` gate, so their read-count gates *were* the entire
 evidence-sufficiency floor for SVs. Removing them means SV evidence
 sufficiency is now decided purely by the downstream `somlod`/`maxlod` filter
-on the bps columns (a real behavior shift: a well-aligned contig with even
+on the bps columns — postprocess now applies one by default, `--sv-maxlod 8`
+(a real behavior shift: a well-aligned contig with even
 1 split read can now reach PASS).
 
 **Removed (all pure read-count gates):**
@@ -490,18 +502,24 @@ already done, so reruns are near-instant):
    Y -> 24, M -> 25, non-standard -> end). **Dedup is by canonical breakpoint
    pair**: each pair is canonicalized (lesser breakend first) so reciprocal
    `A/B` and `B/A` rows collapse -- the old shell adjacency-sort dedup missed
-   that. Per canonical pair the surviving row is the one with the **LOWEST
-   somlod** (tie-break: higher maxlod) -- deliberately conservative against
-   promoting a germline event to somatic. Emits FOUR files:
+   that. Per canonical pair the surviving row is chosen **PASS first, then
+   highest maxlod, then lowest somlod** (2.5.1). It used to be "lowest somlod
+   wins" regardless of confidence, which let a filtered duplicate from a
+   neighbouring window (BLACKLIST/LOWMAPQ/…, or an NA somlod parsing to −1e30)
+   displace the PASS somatic copy — 54 true events lost on the 10,917-SV sim. Emits FOUR files:
    `.bps.sorted.txt.gz` (all rows, sorted), `.bps.sorted.dedup.txt.gz` (one
    winner per canonical pair), `.bps.sorted.dedup.pass.txt.gz` (winners with
-   `confidence == PASS`), and `.bps.sorted.dedup.pass.somatic.txt.gz` (PASS
+   `confidence == PASS`, minus non-INDEL rows with `maxlod < --sv-maxlod`,
+   default 8 — see below), and `.bps.sorted.dedup.pass.somatic.txt.gz` (PASS
    winners with the somatic flag set). `svaba tovcf` consumes
    `.bps.sorted.dedup.txt.gz`.
    - Column indices are hard-coded from `BreakPoint::header()` (0-based in
      the C++): `0 chr1 .. 5 strand2`, `29 cname`, `31 confidence`, `35 somatic
      flag`, `36 somlod`, `37 maxlod` (= 1-based cols 30/32/36/37/38). Change
      `toFileString`/`header` and these break.
+3b. **`discordant.txt.gz` → one row per cluster id, sorted, in place**
+   (`sortDedupDiscordant`; see the `discordant.txt.gz` schema note). Needed for
+   determinism: `svaba run` writes duplicate ids from overlapping windows.
 4. **Stamp `pass_cnames` into `${ID}.r2c.db`** -- from the Phase-3 winner sets,
    `R2CDatabase::stamp_pass_cnames` writes a small `pass_cnames(cname,
    somatic)` table: every PASS winner's cname, with `somatic = 1` when the
@@ -516,7 +534,21 @@ already done, so reruns are near-instant):
 CLI: `svaba postprocess -i <ID> [options]`. Flags: `-t/--threads`,
 `-m/--mem` (per samtools-sort thread, e.g. `4G`), `--sort-only` (sort + @PG +
 index, skip dedup), `--dedup-only` (skip sort, assume already coordinate-
-sorted), `--split`, `-v/--verbose`, `-h/--help`. With the per-phase
+sorted), `--split`, `--sv-maxlod X`, `-v/--verbose`, `-h/--help`.
+
+**`--sv-maxlod` (default 8, `kDefaultSvMaxlod` in `SvabaPostprocess.h`)** is
+the SV evidence floor for the final call set, added 2.5.1 because the SV
+scoring paths have no LOD gate (see the design-decision note above). It is
+deliberately *not* a FILTER flag: low-maxlod SVs stay `PASS` in `bps.txt.gz`
+and `.sorted.dedup`, so users can re-titrate; only the `.pass` /
+`.pass.somatic` files (and the r2c `pass_cnames` table) drop them. INDEL rows
+are exempt (they have `LOWLOD`). Postprocess always prints the cutoff in use,
+and says so when it is the default. `svaba refilter --sv-maxlod` passes the
+same value through. `svaba tovcf --sv-maxlod` (same default, `VCFFile::sv_maxlod`,
+applied in `writeSvsSingleFile`) drops the same SVs from the SV VCF, or writes
+them with `FILTER=LOWSVLOD` under `--include-nonpass`; `VCFFile::sv_maxlod`
+defaults to -inf so `svaba run`/`refilter` VCF writing is unchanged. Measured on the 2.5.1 build: HG008 F1 0.51 → 0.77
+(FP 373 → 51, 2 truth SVs lost); 10,917-SV sim recall 93.1% → 92.9%. With the per-phase
 auto-skips, a rerun on already-postprocessed files is effectively instant --
 handy for refreshing just the index or the bps subsets.
 
@@ -572,7 +604,11 @@ now this is the reference):
 
 Flag surface:
 ```
-svaba tovcf -i BPS.txt.gz -b BAM -a ID [options]
+svaba tovcf -i BPS.txt.gz -b BAM -G REF.fa -a ID [options]
+  -G FILE                 faidx'd reference (required): SV REF bases, since
+                          records are left-shifted through microhomology
+                          (Manta convention, CIPOS/CIEND) and <DUP>/<INV -->
+                          POS is a padding base
   --sv-out FILE           override SV path (default ${ID}.sv.vcf.gz)
   --indel-out FILE        override indel path (default ${ID}.indel.vcf.gz)
   --plain                 write plain .vcf (no bgzip)
@@ -1058,7 +1094,18 @@ removed and a trailing `valid` flag added). **Every** cluster in
 `SvabaOutputWriter` is gone) so any id that lands in the bps contig
 column is always findable here; `valid=0` marks the geometric-invalidity
 case (overlapping intrachrom regions) that used to be silently dropped.
-`DiscordantCluster::header()`/`toFileString()` must stay in lockstep.
+`DiscordantCluster::header()`/`toFileString()` must stay in lockstep. **Determinism fix (Nov 2026):** `unit.m_disc` is now a
+`std::vector<DiscordantCluster>` (every window's clusters, appended in
+`SvabaRegionProcessor` right after clustering). It used to be a map keyed by
+cluster id, accumulated across all windows a thread handled between memory
+flushes; the same cluster is often formed by several windows, so a duplicate
+was written once or once-per-thread depending on scheduling (and the
+surviving copy's counts depended on order) -- the file varied between
+identical runs while calls stayed identical. `svaba postprocess` Phase 3b
+(`sortDedupDiscordant`) now rewrites `${ID}.discordant.txt.gz` in place:
+one row per id (max tcount+ncount, ties by line bytes), coordinate-sorted
+(chrSortKey, pos, strand x2, then line), idempotent. Test check G7.
+Raw `svaba run` output (before postprocess) has duplicate ids by design.
 
 ## r2c SQLite database (v4)
 
@@ -1518,6 +1565,8 @@ tumor/normal WGS — full data + plots in `opt/thread_scaling/` (harness:
   (`-p 32`: −22% wall, +41% CPU-h).
 - No sharp knee at the socket boundary; NUMA is second-order at this scale.
 - Memory ≈ 5.5 GiB fixed + ~0.55 GiB/thread.
+  (Measured with `THREAD_CONTIG_LIMIT = 5'000`, which made RSS climb through
+  a run; back at 250 since 2.5.1, chr1 `-p 24` stays flat at ~9.7 GiB.)
 
 Build flag recommendation for production runs (see "Build system"):
 `-O3 -mcpu=native` on bwa + fermi-lite + (via `CMAKE_CXX_FLAGS_RELWITHDEBINFO`)
@@ -1736,6 +1785,16 @@ does NOT corrupt AD — it only makes the somatic test see normal evidence it
 would otherwise miss. Over-counting the normal only ever makes a call *less*
 somatic (the safe direction).
 
+**Indel kmer frame bug (fixed 2.5.1).** An indel BreakPoint's `seq` is the
+contig in **BAM/genome-forward** orientation (`r->Sequence()` in the indel
+ctor), the same frame as its `b1.cpos`. `junctionKmer()` used to run every BP
+through `cpos_on_m_seq()` (BAM-forward → assembly-native), which on a
+*flipped* contig mirrored the indel's position, so the indel `jxn_kmer` was
+plain reference sequence ~tens of bp away. The KC net then credited ordinary
+reference reads in the normal as alt (KC 1–3) and flipped true somatic indels
+to germline. Now indels use `b1.cpos` directly; SVs (whose `seq` is m_seq)
+still convert. Lesson: check which frame `seq` is in before converting cpos.
+
 **`KC` FORMAT field (genotype schema bump; core columns unchanged at 54/v5).**
 `kmer_alt` is emitted as the **10th, trailing** subfield of each per-sample
 genotype block: `GT:AD:DP:SR:DR(/CR):GQ:PL:LO:LO_n:KC`. Appending it last keeps
@@ -1803,6 +1862,97 @@ Verified on chr22 with a synthetic `anno.bed`: the 17674550/17674665 deletion
 got `repeat_anno=AluY|L1HS` (reciprocal row `L1HS|AluY`, per-breakend ordered);
 a poly-A-bearing insertion got `poly_a=7`; `tovcf` emitted `REPEAT_ANNO=AluY|L1HS`
 and the `##INFO` lines; postprocess preserved both columns.
+
+## Mobile-element insertions (v8 schema) — November 2026
+
+Approved by the author as an exception to the "no internal repeat classifier"
+stance above: MEIs need it because the call itself is wrong without it. An
+L1/Alu/SVA insertion's junction contig = unique site flank + element sequence;
+BWA puts the element part on an arbitrary reference copy at MAPQ ~0, so the
+row was a translocation to a random copy, vetoed LOWMAPQ/BLACKLIST/COMPETEDISC
+(HG008: 0/14 truth INS:ME; only 3' transductions passed, as BNDs).
+
+- **Index** — `MobileElement.{h,cpp}`: 13-mer index over the consensus set,
+  best colinear chain per (element, strand, 16-bp diagonal bin ±1);
+  low-complexity k-mers (period <= 6: poly-A, SVA hexamer VNTR) never indexed.
+  Built-in set = `MobileElementConsensus.h`, GENERATED from
+  `tracks/mobile_elements.fa` by `scripts/gen_me_consensus.py` (L1HS: samtools
+  consensus of the 306 full-length hg38 L1HS copies; AluY, SVA_F: Dfam CC0;
+  terminal poly-A stripped). `--me-fasta` (code 1704) replaces it, `--no-mei`
+  (1705) disables; `sc.me_index` (null when off), built in `run_svaba.cpp`.
+- **Annotation** — `AlignedContig::annotateMobileElements()` (end of the ctor,
+  before blacklist/scoring). Fragments: ME (element hit + poly-A covering >= half
+  the segment AND MAPQ < 20), ANCHOR (MAPQ >= 20, >= 40 bp), else JUNK; runs of
+  ME/JUNK between anchors are one element block. A confidently placed (MAPQ >=
+  20) element fragment < 150 bp is `placed_me` → the row is `me_tentative`
+  (kept only if a firm element junction shares its site — catches Alu 3' end +
+  poly-A scraps BWA happened to place). An element block within 1 Mb (`kMeLocalDist`) of its
+  anchor on the same chromosome is NOT an MEI (real partner of a local SV). A
+  poly-A tail >= 10 enables a relaxed query (3 k-mers / 16 bp) on the bases
+  before it. Side 3 (element inserted between two anchors, local or global
+  break) needs both anchors at one site (same chr, <= 100 bp apart). `BreakPoint::setMobileElement()` writes `me_side`/`me_info`.
+- **Events / transductions / pooling** — `SvabaRegionProcessor` right after
+  `setLocal`: tentative rows resolved; element rows clustered by anchor
+  (`kMeiSiteSlop` 60 bp) → `me_event = mei_<chr>_<pos>`; transduction rows
+  (`setTransduction`, family `TD`) attached (a) partnered: distant-partner row,
+  both ends MAPQ >= 30, sharing a site with an element row; (b) orphan: two
+  distant-partner rows sharing a site (opposite strands, P+ - P- in [-10,60])
+  and a source (within 5 kb, opposite strands), one with a poly-A insert >= 8,
+  site ends MAPQ >= 30 and >= 1 source end MAPQ >= 30. Before scoring, per
+  sample, `supporting_reads` are unioned across an event's rows
+  (`poolSupportInto` / `setPooledSupport`) — an insertion is one allele.
+  Discordant clusters are combined BEFORE this block (moved up from after the
+  blacklist) because three "SV through a repeat copy" vetoes run here: (1)
+  local-reference test (>= 80% of the element segment's 25-mers within +-3 kb
+  of the anchor); (2) element-side discordant mates mean MAPQ >= 30
+  (`kMeDiscMapq`; HG008 real <= 16, MEI-sim SVA 25, sim SVs-into-L1 7/23/37 --
+  thin margin, only the clearest case is caught); (3) partnered TD needs the
+  source end within 15 kb downstream of a reference L1 3' end
+  (`l1_3prime_upstream`, same scan as tovcf's `partnered_td_length`); a
+  confidently placed distant row at an element site that FAILS it marks the
+  event as an ordinary SV and dissolves it, unless a row has poly-A >= 10
+  (HG008 chr4:134389657 has a junk MAPQ>=30 distant row + an 81 bp poly-A).
+  Found via the 10.9k-SV sim (no MEIs): 25 somatic "MEI" events, 29 on truth
+  SVs; most are one junction + a short young-L1 fragment, no poly-A --
+  inherently ambiguous (a 3'-junction-without-poly-A rule would kill
+  twin-primed real MEIs: 3/8 HG008 truth). Benchmark scorers must collapse
+  rows by `me_event` (~/scripts/svaba_history/score_history.py `mei_call`).
+- **Single-breakend rows** — a single-alignment contig (anchor MAPQ >= 20, >= 40
+  bp) whose soft clip (>= 20 bp) passes `element_hit` gets a BreakPoint from
+  the new ctor `BreakPoint(sc, anchor, element_on_right, clip_len, alc)`: the
+  element side is virtual (copy of the anchor's position, opposite strand,
+  MAPQ 0), so the bps row has pos1 == pos2; `me_single`; scored like any
+  element junction. MEI sim: 1 (recovers a DSCRD-only SVA); main suite: 0.
+- **Scoring** — `score_mei()` for me_side 1/2 (non-DSCRD/INDEL): every
+  alignment gate on the anchor (`meAnchor()`) only; DUPREADS / TOOSHORT /
+  WEAKCONTIG kept. `checkBlacklist` and the walker local blacklist skip the
+  element side.
+- **bps v8** — cols 59-60 `me_info` (`FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE`,
+  '/'-delimited so the parser's colon test still works) and `me_event`; parse
+  recovers `me_side` from the last field so refilter re-scores identically.
+- **VCF** — `build_mei_record` in `vcf.cpp` (symbolic mode only; `--always-bnd`
+  keeps BNDs): one `<INS:ME:LINE1|ALU|SVA>` (`<INS:ME>` for TD-only) per
+  me_event; best row (PASS, maxlod) supplies FILTER/QUAL/LODs/genotypes;
+  POS = the `+` anchor (insert follows it; TSD = ref[P-..P+]) else P- - 1;
+  polarity from the poly-A (3') junction (5' ends can be inverted);
+  SVLEN = consensus length - 5'-most consensus base + 1 + transduced + poly-A
+  (a lower bound when the 5' junction is missing, except Alu -> full length;
+  a partnered transduction's length is measured from the source L1's 3' end
+  found by scanning +-15 kb of reference with the index,
+  `partnered_td_length`). MEI sim: SVLEN within truvari's 70% for 59/64; the
+  rest are one-sided L1/SVA or 5'-inverted L1s (true 5' end not observable).
+- **DUPREADS fix (general)** — `splitCoverage` counts distinct *unclipped 5'*
+  starts; with `Position()` every left-clipped read at a one-sided junction
+  shared one start.
+- **Test** — `test/run_mei_test.sh` (separate from run_tests: needs the full
+  hg38 BWA index): `simulate_mei.py` (eleven 2 Mb windows, 67 insertions incl.
+  twin-primed L1s, transductions from the chr22 hot L1 and from a germline
+  non-reference L1; reads aligned to the FULL genome so element reads
+  multimap), svaba `-k`, `check_mei.py` (bps + `--vcf`; exit 1 below 85%
+  recall / 80% classified, or on any germline-called-somatic / FP).
+  Baseline 12/56 somatic → 52/56; 0 FP; VCF family 64/64, polarity 55/55.
+  Known misses: two one-junction L1s with 4 reads (maxlod ~7, under
+  --sv-maxlod 8; the other junction never assembled), a WEAKCONTIG orphan TD.
 
 ## Insert-size learning (robust SD) — false-somatic bug
 

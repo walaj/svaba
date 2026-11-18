@@ -60,7 +60,7 @@ svaba run -t tumor.bam -n normal.bam -G ref.fa -a my_run -p 4 -k chr22 \
 svaba postprocess -i my_run -t 8 -m 4G
 
 # 3. Convert the deduped bps.txt.gz to VCFv4.5 (SV + indel)
-svaba tovcf -i my_run.bps.sorted.dedup.txt.gz -b tumor.bam -a my_run
+svaba tovcf -i my_run.bps.sorted.dedup.txt.gz -b tumor.bam -G ref.fa -a my_run
 ```
 
 A single-sample call drops `-n`. Any number of cases/controls can be jointly
@@ -93,8 +93,8 @@ SvABA is a multi-tool binary; `svaba help` lists everything.
 
 ## Output files
 
-`${ID}.bps.txt.gz` is the primary output — one row per breakpoint, with a v4
-schema of 53 core columns plus one FORMAT-style block per sample. Full column
+`${ID}.bps.txt.gz` is the primary output — one row per breakpoint, with a v8
+schema of 60 core columns plus one FORMAT-style block per sample. Full column
 reference below.
 
 The VCF files (`${ID}.sv.vcf.gz`, `${ID}.indel.vcf.gz`) declare `VCFv4.5`, use
@@ -102,6 +102,15 @@ symbolic alleles where unambiguous, and carry the canonical scoring in INFO:
 `MAXLOD` (variant-vs-error, per-sample max), `SOMLOD` (somatic LLR), `SOMATIC`
 (flag), `SVCLAIM` (evidence class). VCF `QUAL` defaults to `.` — filter on
 `FILTER=PASS` or the two LOD fields, not QUAL.
+
+**Mobile-element insertions.** svaba recognizes L1, Alu and SVA insertions
+(and 3' transductions) by matching contig sequence to built-in consensus
+sequences (`--me-fasta` to replace them, `--no-mei` to turn this off). Their
+junction rows carry `me_info` / `me_event` in `bps.txt.gz` and are scored on
+the insertion-site side only, and `svaba tovcf` writes each insertion as one
+`<INS:ME:LINE1>` / `<INS:ME:ALU>` / `<INS:ME:SVA>` record (`<INS:ME>` for an
+orphan transduction) with `SVLEN`, `MEINFO`, `POLYA`, `TSDLEN` and
+`TRANSDUCTION`.
 
 `${ID}.contigs.bam` holds every assembled contig; `${ID}.runtime.txt` holds
 per-region timing; `${ID}.log` is the run log.
@@ -112,7 +121,7 @@ Opt-in outputs (behind `--dump-reads`, can run to tens of GB on deep samples):
 
 ### `bps.txt.gz` column reference
 
-Columns are 1-indexed (awk `$1` == `chr1`). This is the v4 schema emitted by
+Columns are 1-indexed (awk `$1` == `chr1`). This is the v8 schema emitted by
 `BreakPoint::toFileString`; positions are 1-based (SAM/VCF convention).
 `x` marks an empty string field; `.` marks an empty numeric/id field.
 
@@ -171,9 +180,16 @@ Columns are 1-indexed (awk `$1` == `chr1`). This is the v4 schema emitted by
 | 51 | `flipped` | Contig orientation flag (1 = contig flipped relative to side 1) |
 | 52 | `bp_id` | Unique per-BP identifier `bpTTTNNNNNNNN` (thread `TTT`, counter `NNNNNNNN`). Joins to `bps.txt` col 52, the BAM `bi:Z` tag, `r2c.db`'s `split_bps`/`disc_bps`, and the VCF `EVENT=` field. `.` if unset |
 | 53 | `jxn_kmer` | 20 bp contig sequence spanning the breakend junction — a read-search query for `svaba extract-pairs -f bps.txt.gz`. `.` when no precise junction exists |
-| 54+ | *per-sample block* | One `FORMAT`-style block per BAM (order matches the header row) — see below |
+| 54 | `disc_cluster` | Discordant-cluster id; `.` if none |
+| 55 | `repeat_anno` | `--annotation` labels overlapping each breakend, `b1labels|b2labels`; `.` if none |
+| 56 | `poly_a` | Longest poly-A/T run in `insert` |
+| 57 | `matchlen1` | Contig-alignment match length, side 1 (`-1` = unset) |
+| 58 | `matchlen2` | Contig-alignment match length, side 2 |
+| 59 | `me_info` | Mobile-element insertion annotation `FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE` (e.g. `L1/L1HS/5243-5390/+/18/2`): element consensus and the range of it on the contig, element strand at the insertion site, poly-A run at the junction, and which breakend is element sequence (1/2; 3 = the element is the inserted sequence between two anchored ends). `TD/<source>/1-<len>/./<polyA>/<side>` marks a 3' transduction junction. `.` if none |
+| 60 | `me_event` | Id shared by the junction rows of one insertion (`mei_<chr>_<pos>`); `.` if none |
+| 61+ | *per-sample block* | One `FORMAT`-style block per BAM (order matches the header row) — see below |
 
-**Per-sample block** (columns 54+, one per BAM), colon-delimited
+**Per-sample block** (columns 61+, one per BAM), colon-delimited
 `GT:AD:DP:SR:DR:GQ:PL:LO:LO_n`:
 
 | Sub | Name | Description |

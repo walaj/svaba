@@ -29,8 +29,8 @@
 //
 //   Phase 3: Sort + dedup + filter bps.txt.gz.
 //     In-memory: contiguous slab + lightweight sort index. Canonical AB==BA
-//     dedup with lowest-somlod winner selection (conservative against false
-//     somatic calls). Outputs: .sorted, .sorted.dedup, .sorted.dedup.pass,
+//     dedup; winner = PASS row first, then highest maxlod, then lowest
+//     somlod. Outputs: .sorted, .sorted.dedup, .sorted.dedup.pass,
 //     .sorted.dedup.pass.somatic.
 //
 //   Phase 4: Filter r2c.txt.gz to PASS / PASS+somatic contigs.
@@ -45,4 +45,17 @@
 //
 // CLI:  svaba postprocess -i <ID> [-t THREADS] [-m MEM] [-v V]
 //                         [--sort-only | --dedup-only] [--split]
+//                         [--sv-maxlod X]
 void runPostprocess(int argc, char** argv);
+
+#include <cstddef>
+#include <string>
+
+// Phase 3 only: ${id}.bps.txt.gz -> ${id}.bps.sorted / .sorted.dedup /
+// .sorted.dedup.pass / .sorted.dedup.pass.somatic (.txt.gz). Returns the
+// number of input rows. No-op (returns 0) when the input is absent.
+// Non-INDEL PASS rows with maxlod < sv_maxlod are kept out of the .pass
+// files (they stay in .sorted.dedup). kDefaultSvMaxlod is the recommended value.
+inline constexpr double kDefaultSvMaxlod = 8.0;
+std::size_t sortDedupFilterBpsFiles(const std::string& id, int verbose,
+                                    double sv_maxlod = kDefaultSvMaxlod);

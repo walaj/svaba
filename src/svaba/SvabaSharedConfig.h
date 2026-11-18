@@ -12,6 +12,7 @@
 
 class SvabaOutputWriter;
 class SvabaLogger;
+namespace svaba { class MobileElementIndex; }
 class SvabaOptions;
 class SvabaOutputWriter;
 class DBSnpFilter;
@@ -74,6 +75,10 @@ class SvabaSharedConfig {
   SeqLib::GenomicRegionCollection<AnnoRegion> annotation;
 
   SeqLib::GRC           file_regions;
+
+  // mobile-element consensus k-mer index (MEI recognition); null with --no-mei.
+  // Built once in run_svaba before the workers start, read-only afterwards.
+  std::shared_ptr<const svaba::MobileElementIndex> me_index;
 
   SeqLib::GRC           germline_svs;
 

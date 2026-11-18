@@ -51,6 +51,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -134,9 +135,14 @@ struct Opts {
   bool        sort_only  = false;  // skip dedup
   bool        dedup_only = false;  // skip sort (assume sorted)
   bool        split      = false;  // split BAMs by QNAME source prefix
+  // maxlod floor for non-INDEL rows entering the .pass/.pass.somatic bps
+  // files. Not a FILTER flag: the row keeps conf=PASS in bps.txt.gz and the
+  // dedup file, so the threshold stays a tunable sensitivity/specificity knob.
+  double      sv_maxlod  = kDefaultSvMaxlod;
+  bool        sv_maxlod_given = false;
 };
 
-enum { OPT_SORT_ONLY = 1000, OPT_DEDUP_ONLY, OPT_MEM, OPT_SPLIT };
+enum { OPT_SORT_ONLY = 1000, OPT_DEDUP_ONLY, OPT_MEM, OPT_SPLIT, OPT_SV_MAXLOD };
 
 const char* kShortOpts = "hi:t:m:v:";
 const struct option kLongOpts[] = {
@@ -148,6 +154,7 @@ const struct option kLongOpts[] = {
   { "sort-only",  no_argument,       nullptr, OPT_SORT_ONLY  },
   { "dedup-only", no_argument,       nullptr, OPT_DEDUP_ONLY },
   { "split",      no_argument,       nullptr, OPT_SPLIT      },
+  { "sv-maxlod",  required_argument, nullptr, OPT_SV_MAXLOD  },
   { nullptr, 0, nullptr, 0 }
 };
 
@@ -172,6 +179,11 @@ void printUsage() {
     "      --split               Split dedup-eligible BAMs by QNAME source prefix\n"
     "                            (first 4 chars). Produces ${ID}.${suffix}.${PREFIX}.bam\n"
     "                            for each observed prefix. Runs after dedup.\n"
+    "      --sv-maxlod <x>       maxlod cutoff for SVs (non-INDEL) written to\n"
+    "                            ${ID}.bps.sorted.dedup.pass[.somatic].txt.gz.\n"
+    "                            Rows below it stay PASS in the dedup file; this\n"
+    "                            only trims the final call set. Indels are gated\n"
+    "                            by LOWLOD in svaba run instead. [8, recommended]\n"
     "  -v, --verbose <0-3>       Verbosity. [1]\n"
     "  -h, --help                This message.\n";
 }
@@ -191,6 +203,14 @@ Opts parseOpts(int argc, char** argv) {
       case OPT_SORT_ONLY:  o.sort_only  = true; break;
       case OPT_DEDUP_ONLY: o.dedup_only = true; break;
       case OPT_SPLIT:      o.split      = true; break;
+      case OPT_SV_MAXLOD:
+        if (!(arg >> o.sv_maxlod)) {
+          std::cerr << "ERROR: --sv-maxlod needs a number (recommended: "
+                    << kDefaultSvMaxlod << ")\n";
+          std::exit(EXIT_FAILURE);
+        }
+        o.sv_maxlod_given = true;
+        break;
       default: printUsage(); std::exit(EXIT_FAILURE);
     }
   }
@@ -557,6 +577,7 @@ constexpr int kBpsCol_Pos2   = 4;
 constexpr int kBpsCol_Strand2= 5;
 constexpr int kBpsCol_Cname  = 29;  // contig_and_region (join key for r2c)
 constexpr int kBpsCol_Conf   = 31;  // "PASS" / "LOWMAPQ" / etc
+constexpr int kBpsCol_Type   = 32;  // "ASSMB" / "ASDIS" / "DSCRD" / "INDEL"
 constexpr int kBpsCol_Somatic= 35;  // "0" or "1"
 constexpr int kBpsCol_Somlod = 36;  // somatic log-odds (lower = more conservative)
 constexpr int kBpsCol_Maxlod = 37;
@@ -599,7 +620,8 @@ struct BpsSortEntry {
   char     strand1;
   char     strand2;
   float    maxlod;      // for descending sort; float precision is fine
-  float    somlod;      // somatic LOD; used for dedup tie-breaking (keep lowest)
+  float    somlod;      // somatic LOD; dedup's last tie-break (keep lowest)
+  bool     pass = false; // confidence == "PASS"; dedup prefers PASS rows
   uint32_t offset;      // byte offset into slab
   uint32_t length;      // line length (excl newline)
   // For tie-breaking unknown chromosomes lexicographically, we store
@@ -692,7 +714,7 @@ float parseFloat(std::string_view sv) {
 //   ${id}.bps.sorted.dedup.pass.somatic.txt.gz
 // Populates pass_cnames / som_cnames with cnames of PASS / PASS+somatic
 // winners (for downstream r2c filtering).
-size_t sortDedupFilterBps(const std::string& id, int verbose,
+size_t sortDedupFilterBps(const std::string& id, int verbose, double sv_maxlod,
                           std::unordered_set<std::string>& pass_cnames,
                           std::unordered_set<std::string>& som_cnames) {
   // Find the input: try .bps.txt.gz first, then .bps.txt
@@ -792,6 +814,7 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
     auto f_strand2= getField(line.data(), length, kBpsCol_Strand2);
     auto f_maxlod = getField(line.data(), length, kBpsCol_Maxlod);
     auto f_somlod = getField(line.data(), length, kBpsCol_Somlod);
+    auto f_conf   = getField(line.data(), length, kBpsCol_Conf);
 
     entry.chr1_key = chrSortKey(f_chr1);
     entry.pos1     = parseInt(f_pos1);
@@ -801,6 +824,7 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
     entry.strand2  = f_strand2.empty() ? '+' : f_strand2[0];
     entry.maxlod   = parseFloat(f_maxlod);
     entry.somlod   = parseFloat(f_somlod);
+    entry.pass     = (f_conf == "PASS");
     // chr_name views will be set after slab is finalized (no more reallocs).
     entry.chr1_name = {};
     entry.chr2_name = {};
@@ -865,13 +889,18 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
   //   row B: chr5 900 - chr1 100 +
   // The old shell-script dedup used adjacent-comparison on the raw key and
   // missed this. We canonicalize: always put the "lesser" breakend first
-  // (compare chr_key, then pos, then strand), then pick the representative
-  // with the LOWEST somlod — conservative against calling germline events
-  // as somatic. If somlod ties, prefer higher maxlod.
+  // (compare chr_key, then pos, then strand), then pick ONE representative:
+  //   1. a PASS row beats any non-PASS row;
+  //   2. then the higher maxlod (the window that saw the most evidence);
+  //   3. then the lower somlod (conservative tie-break on somatic status).
+  // This used to be "lowest somlod wins" regardless of confidence, which let
+  // a filtered duplicate (BLACKLIST/LOWMAPQ/... from a neighbouring window,
+  // or an NA somlod, which parses to -1e30) displace the PASS somatic copy of
+  // the same junction — dropping true calls from the dedup/pass outputs.
   //
   // Two-pass approach:
-  //   Pass 1: for each canonical pair, find the index of the winner (lowest
-  //           somlod) and store it in a set.
+  //   Pass 1: for each canonical pair, find the index of the winner (rule
+  //           above) and store it in a set.
   //   Pass 2: walk sorted index, write all rows to sorted output; write
   //           only winners to dedup/pass/somatic outputs.
 
@@ -915,7 +944,7 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
       return {e.chr2_key, e.pos2, e.chr1_key, e.pos1, e.strand2, e.strand1};
   };
 
-  // --- Pass 1: select winners (lowest somlod per canonical pair) -----------
+  // --- Pass 1: select winners (PASS > maxlod > -somlod per pair) -----------
   // Map canonical key → index into `index` vector of the best row.
   std::unordered_map<CanonicalKey, size_t, CanonicalKeyHash> winners;
   winners.reserve(index.size() / 2);
@@ -924,15 +953,19 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
     CanonicalKey ckey = makeCanonical(index[i]);
     auto [it, inserted] = winners.try_emplace(ckey, i);
     if (!inserted) {
-      // Already have a candidate — replace if this row has lower somlod,
-      // or same somlod but higher maxlod (better evidence it's real).
+      // Already have a candidate — replace it if the challenger ranks
+      // higher: PASS first, then higher maxlod, then lower somlod.
       const auto& cur_best = index[it->second];
       const auto& challenger = index[i];
-      if (challenger.somlod < cur_best.somlod ||
-          (challenger.somlod == cur_best.somlod &&
-           challenger.maxlod > cur_best.maxlod)) {
+      bool better;
+      if (challenger.pass != cur_best.pass)
+        better = challenger.pass;
+      else if (challenger.maxlod != cur_best.maxlod)
+        better = challenger.maxlod > cur_best.maxlod;
+      else
+        better = challenger.somlod < cur_best.somlod;
+      if (better)
         it->second = i;
-      }
     }
   }
 
@@ -943,10 +976,10 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
 
   if (verbose >= 1)
     logLine("[bps] dedup: ", index.size(), " rows -> ", winners.size(),
-            " unique canonical pairs (lowest-somlod selection)");
+            " unique canonical pairs (PASS > maxlod > -somlod selection)");
 
   // --- Pass 2: write outputs -----------------------------------------------
-  size_t n_sorted = 0, n_dedup = 0, n_pass = 0, n_som = 0;
+  size_t n_sorted = 0, n_dedup = 0, n_pass = 0, n_som = 0, n_sv_lowlod = 0;
 
   for (size_t i = 0; i < index.size(); ++i) {
     const auto& e = index[i];
@@ -971,6 +1004,14 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
     auto conf = getField(line_ptr, line_len, kBpsCol_Conf);
     if (conf != "PASS")
       continue;
+
+    // SV maxlod floor for the final call set (see Opts::sv_maxlod). NA
+    // maxlod parsed to -1e30 above, so it falls below any cutoff.
+    if (e.maxlod < sv_maxlod &&
+        getField(line_ptr, line_len, kBpsCol_Type) != "INDEL") {
+      ++n_sv_lowlod;
+      continue;
+    }
 
     gzwrite(gz_pass, line_ptr, static_cast<unsigned>(line_len));
     gzwrite(gz_pass, "\n", 1);
@@ -1001,9 +1042,115 @@ size_t sortDedupFilterBps(const std::string& id, int verbose,
       std::chrono::steady_clock::now() - t0).count();
   logLine("[bps] done in ", std::fixed, std::setprecision(1), elapsed, "s: ",
           n_sorted, " sorted, ", n_dedup, " dedup, ",
-          n_pass, " pass, ", n_som, " somatic");
+          n_pass, " pass, ", n_som, " somatic (", n_sv_lowlod,
+          " PASS SVs held out of pass files by --sv-maxlod ", sv_maxlod, ")");
 
   return n_lines;
+}
+
+// ---------- discordant.txt.gz: one row per cluster id, sorted ----------
+//
+// `svaba run` writes every window's discordant clusters, and the same cluster
+// (same id) is often formed by several windows, each with the read counts it
+// saw. Keep exactly one row per id -- the one with the most reads (tcount +
+// ncount), ties broken by the full line bytes -- and sort by coordinate, so
+// the file is identical across runs and -p, and every bps `disc_cluster` id
+// joins to one row. Idempotent: a deduplicated, sorted file maps to itself.
+// Columns (DiscordantCluster::header): 0 chr1 1 pos1 2 strand1 3 chr2 4 pos2
+// 5 strand2 6 tcount 7 ncount ... 13 id.
+size_t sortDedupDiscordant(const std::string& id, int verbose) {
+  const std::string path = id + ".discordant.txt.gz";
+  if (!fileExists(path)) {
+    if (verbose >= 1) logLine("[discordant] skipping: ", path, " not found");
+    return 0;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  gzFile in = gzopen(path.c_str(), "rb");
+  if (!in) throw std::runtime_error("discordant: cannot gzopen " + path);
+  gzbuffer(in, 256 * 1024);
+
+  std::string header, line;
+  std::vector<char> buf(8192);
+  auto readLine = [&](std::string& out) -> bool {
+    out.clear();
+    while (gzgets(in, buf.data(), static_cast<int>(buf.size()))) {
+      out.append(buf.data());
+      if (!out.empty() && out.back() == '\n') { out.pop_back(); return true; }
+    }
+    return !out.empty();
+  };
+
+  struct Row { std::string line; long reads; };
+  std::unordered_map<std::string, Row> best;   // id -> chosen row
+  size_t n_in = 0;
+  bool first = true;
+  while (readLine(line)) {
+    if (line.empty()) continue;
+    if (first) {
+      first = false;
+      if (line.rfind("chr1\tpos1\t", 0) == 0) { header = line; continue; }
+    }
+    ++n_in;
+    std::string_view f[14];
+    size_t start = 0;
+    int nf = 0;
+    for (size_t i = 0; i <= line.size() && nf < 14; ++i)
+      if (i == line.size() || line[i] == '\t') {
+        f[nf++] = std::string_view(line).substr(start, i - start);
+        start = i + 1;
+      }
+    if (nf < 14) continue;   // malformed: drop
+    const long reads = std::atol(std::string(f[6]).c_str()) + std::atol(std::string(f[7]).c_str());
+    auto [it, fresh] = best.try_emplace(std::string(f[13]), Row{line, reads});
+    if (!fresh && (reads > it->second.reads ||
+                   (reads == it->second.reads && line < it->second.line)))
+      it->second = Row{line, reads};
+  }
+  gzclose(in);
+
+  struct Key { int c1; long p1; char s1; int c2; long p2; char s2; const std::string* line; };
+  std::vector<Key> rows;
+  rows.reserve(best.size());
+  for (const auto& [_, r] : best) {
+    std::string_view f[6];
+    size_t start = 0;
+    int nf = 0;
+    for (size_t i = 0; i <= r.line.size() && nf < 6; ++i)
+      if (i == r.line.size() || r.line[i] == '\t') {
+        f[nf++] = std::string_view(r.line).substr(start, i - start);
+        start = i + 1;
+      }
+    rows.push_back({chrSortKey(f[0]), std::atol(std::string(f[1]).c_str()), f[2].empty() ? '.' : f[2][0],
+                    chrSortKey(f[3]), std::atol(std::string(f[4]).c_str()), f[5].empty() ? '.' : f[5][0],
+                    &r.line});
+  }
+  std::sort(rows.begin(), rows.end(), [](const Key& a, const Key& b) {
+    if (a.c1 != b.c1) return a.c1 < b.c1;
+    if (a.p1 != b.p1) return a.p1 < b.p1;
+    if (a.s1 != b.s1) return a.s1 < b.s1;
+    if (a.c2 != b.c2) return a.c2 < b.c2;
+    if (a.p2 != b.p2) return a.p2 < b.p2;
+    if (a.s2 != b.s2) return a.s2 < b.s2;
+    return *a.line < *b.line;            // total order: unknown contigs share a key
+  });
+
+  const std::string tmp = path + ".postprocess.tmp.gz";
+  gzFile out = gzopen(tmp.c_str(), "wb");
+  if (!out) throw std::runtime_error("discordant: cannot open " + tmp);
+  if (!header.empty()) { gzwrite(out, header.data(), static_cast<unsigned>(header.size())); gzwrite(out, "\n", 1); }
+  for (const auto& k : rows) {
+    gzwrite(out, k.line->data(), static_cast<unsigned>(k.line->size()));
+    gzwrite(out, "\n", 1);
+  }
+  gzclose(out);
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    throw std::runtime_error("discordant: cannot rename " + tmp + " -> " + path);
+  }
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  logLine("[discordant] one row per cluster id, sorted in ", std::fixed, std::setprecision(1), elapsed,
+          "s: ", n_in, " rows -> ", rows.size(), " clusters");
+  return rows.size();
 }
 
 // ---------- r2c.db PASS / somatic flagging ----------
@@ -1304,6 +1451,54 @@ int indexBam(const std::string& bam, const std::string& tag, int verbose) {
 }
 
 // ---------- sort step ----------
+
+// samtools sort allocates its whole in-memory buffer (-m × -@) up front, so
+// the default 2G per thread at -p 24 asks for 48 GB and fails outright on a
+// 32 GB node ("couldn't allocate memory for bam_mem"), leaving the BAM
+// unsorted and unindexed. Cap the per-thread -m so that all concurrently
+// running sort threads together stay within half of MemAvailable. samtools
+// spills to temp files when the buffer fills, so a smaller -m only costs a
+// merge pass, never correctness. Unparseable -m or no /proc/meminfo: as given.
+std::string capSortMem(const std::string& mem, int total_threads,
+                       int verbose) {
+  if (mem.empty() || total_threads < 1) return mem;
+  char* end = nullptr;
+  const double num = std::strtod(mem.c_str(), &end);
+  if (end == mem.c_str() || num <= 0) return mem;
+  double mult = 1.0;
+  if (*end) {
+    switch (std::toupper(static_cast<unsigned char>(*end))) {
+      case 'K': mult = 1024.0; break;
+      case 'M': mult = 1024.0 * 1024; break;
+      case 'G': mult = 1024.0 * 1024 * 1024; break;
+      default: return mem;
+    }
+  }
+  const double requested = num * mult;
+
+  std::ifstream mi("/proc/meminfo");
+  std::string key;
+  long long kb = -1, val;
+  std::string unit;
+  while (mi >> key >> val) {
+    std::getline(mi, unit);
+    if (key == "MemAvailable:") { kb = val; break; }
+  }
+  if (kb <= 0) return mem;
+
+  const double budget = 0.5 * static_cast<double>(kb) * 1024.0;
+  if (requested * total_threads <= budget) return mem;
+
+  const double kMin = 64.0 * 1024 * 1024;  // samtools' own floor is ~1M; keep sane
+  const long long per_mb = static_cast<long long>(
+      std::max(kMin, budget / total_threads) / (1024.0 * 1024));
+  const std::string capped = std::to_string(per_mb) + "M";
+  if (verbose >= 1)
+    logLine("svaba postprocess: capping samtools sort -m ", mem, " -> ", capped,
+            " (", total_threads, " concurrent sort threads, MemAvailable ",
+            kb / (1024 * 1024), " GB)");
+  return capped;
+}
 
 // Run samtools sort on in_bam producing out_bam. Returns process exit code.
 // We don't parse samtools' progress output; samtools -v isn't universally
@@ -1911,6 +2106,15 @@ void splitBySource(const std::string& id, const std::string& suffix,
 
 }  // namespace
 
+// Phase 3 on its own (see header): used by `svaba refilter` so a refiltered
+// bps.txt.gz gets exactly the sorted/dedup/pass/pass.somatic files that
+// `svaba postprocess` writes for a fresh run.
+size_t sortDedupFilterBpsFiles(const std::string& id, int verbose,
+                               double sv_maxlod) {
+  std::unordered_set<std::string> pass_cnames, som_cnames;
+  return sortDedupFilterBps(id, verbose, sv_maxlod, pass_cnames, som_cnames);
+}
+
 void runPostprocess(int argc, char** argv) {
   // Reconstruct the invocation string for the @PG CL: tag BEFORE parseOpts
   // consumes argv via getopt_long. We prepend "svaba" so the CL in the
@@ -1920,6 +2124,18 @@ void runPostprocess(int argc, char** argv) {
   for (int i = 0; i < argc; ++i) { cl.push_back(' '); cl += argv[i]; }
 
   const Opts o = parseOpts(argc, argv);
+
+  // Always state the SV call-set threshold: it decides what lands in the
+  // .pass files, and a silent default would hide that choice.
+  if (o.sv_maxlod_given)
+    std::cerr << "svaba postprocess: SV maxlod cutoff for pass files = "
+              << o.sv_maxlod << " (--sv-maxlod; recommended "
+              << kDefaultSvMaxlod << ")" << std::endl;
+  else
+    std::cerr << "svaba postprocess: --sv-maxlod not given; using the "
+              << "recommended SV maxlod cutoff of " << kDefaultSvMaxlod
+              << " for pass files (lower = more sensitive, higher = more "
+              << "specific)" << std::endl;
 
   // --- Phase 0: merge per-thread outputs ---------------------------------
   // Must run BEFORE active-suffix detection, since merge creates the single
@@ -1968,6 +2184,11 @@ void runPostprocess(int argc, char** argv) {
               << "\n  active: " << act.str() << std::endl;
   }
 
+  // samtools sort buffers are -m per thread, all allocated up front; keep the
+  // phase-1 jobs (max_parallel × per_job_sort_t threads) within RAM.
+  const std::string sort_mem =
+      capSortMem(o.mem, per_job_sort_t * max_parallel, o.verbose);
+
   // Two-phase execution:
   //
   //   Phase 1 (PARALLEL): run samtools sort across all active suffixes
@@ -2004,7 +2225,7 @@ void runPostprocess(int argc, char** argv) {
           o.id,
           suffix,
           per_job_sort_t,
-          o.mem,
+          sort_mem,
           /*do_sort=*/    true,
           /*do_dedup=*/   false,  // deferred to phase 2
           /*do_finalize=*/false,  // phase 1 exits right after sort
@@ -2041,7 +2262,10 @@ void runPostprocess(int argc, char** argv) {
   // Auto-detects bps.txt.gz (or .bps.txt); no-ops if absent.
   // Collects PASS/somatic cname sets for Phase 4 r2c filtering.
   std::unordered_set<std::string> pass_cnames, som_cnames;
-  sortDedupFilterBps(o.id, o.verbose, pass_cnames, som_cnames);
+  sortDedupFilterBps(o.id, o.verbose, o.sv_maxlod, pass_cnames, som_cnames);
+
+  // --- Phase 3b: discordant.txt.gz -> one row per cluster id, sorted -----
+  sortDedupDiscordant(o.id, o.verbose);
 
   // --- Phase 4: filter r2c.txt.gz to PASS / PASS+somatic contigs ----------
   // Auto-detects r2c.txt.gz; no-ops if absent or no PASS cnames.
@@ -2053,7 +2277,8 @@ void runPostprocess(int argc, char** argv) {
     if (o.verbose >= 1)
       std::cerr << "svaba postprocess: phase 5 — split-by-source" << std::endl;
     for (const auto& suffix : kDedupSuffixes) {
-      splitBySource(o.id, suffix, o.threads, o.mem, o.verbose);
+      splitBySource(o.id, suffix, o.threads,
+                    capSortMem(o.mem, o.threads, o.verbose), o.verbose);
     }
   }
 

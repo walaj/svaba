@@ -281,10 +281,11 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
   // Emit EVERY cluster (not just valid() ones) so any cluster whose id lands
   // in the bps.txt contig column can always be found here for debugging; the
   // geometric-validity flag is now the trailing `valid` column.
-  for (const auto& kv : unit.m_disc) {
-    const auto& dc = kv.second;
+  // Every window's clusters are written (duplicates by id included); the
+  // set written no longer depends on which windows shared a thread batch.
+  // `svaba postprocess` sorts the file and keeps one row per id.
+  for (const auto& dc : unit.m_disc)
     os_discordant_ << dc.toFileString(bam_header_, false) << "\n";
-  }
 
   // write contig alignments to BAM
   for (auto& i : unit.master_contigs) {

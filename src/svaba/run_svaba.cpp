@@ -28,6 +28,7 @@
 #include "vcf.h"
 #include "DBSnpFilter.h"
 #include "SvabaUtils.h"
+#include "MobileElement.h"
 #include "SeqLib/BFC.h"
 
 #include "SvabaFileLoader.h"
@@ -328,6 +329,25 @@ void runsvaba(int argc, char** argv) {
   if (sc.annotation.size())
     sc.annotation.CreateTreeMap();
 
+  // mobile-element consensus index (MEI recognition)
+  if (!sc.opts.noMei) {
+    auto mi = std::make_shared<svaba::MobileElementIndex>();
+    if (sc.opts.meFasta.empty()) {
+      mi->loadBuiltin();
+    } else {
+      std::string msg;
+      if (!mi->loadFasta(sc.opts.meFasta, msg)) {
+        logger.log(true, true, "ERROR: --me-fasta: ", msg);
+        throw std::runtime_error("--me-fasta: " + msg);
+      }
+    }
+    std::string names;
+    for (size_t i = 0; i < mi->size(); ++i) names += (i ? "," : "") + mi->name(static_cast<int>(i));
+    logger.log(true, true, "...mobile-element recognition: ", names,
+               sc.opts.meFasta.empty() ? " (built in)" : " (from --me-fasta)");
+    sc.me_index = mi;
+  }
+
   // open the germline sv database
   loader.loadBedRegions(sc.opts.germlineSvFile, sc.germline_svs);
   
@@ -531,7 +551,7 @@ void runsvaba(int argc, char** argv) {
   logger.log(true, true, "");
   logger.log(true, true, "    svaba tovcf -i ", opts.analysisId,
              ".bps.sorted.dedup.txt.gz -b ",
-             opts.main_bam, " -a ", opts.analysisId);
+             opts.main_bam, " -G ", opts.refGenome, " -a ", opts.analysisId);
   // Interactive explorer recipe. The r2c.db is OPTIONAL — `svaba_explore.sh`
   // launches the bps table viewer with whatever inputs you give it. When
   // `--dump-reads` was set, the per-read alignment plot panel also lights

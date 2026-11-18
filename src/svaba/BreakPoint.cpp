@@ -30,6 +30,11 @@
 // n is the max integer given the int size (e.g. 255). x is string with int
 #define INTNSTOI(x,n) std::min((int)n, std::stoi(x));
 
+// Stand-in for an unknown per-end matchlen (BreakPoint hydrated from a
+// bps.txt.gz written before the matchlen1/matchlen2 columns existed). Large
+// enough that every matchlen gate passes.
+static constexpr int UNKNOWN_MATCHLEN = 1 << 20;
+
 static inline std::string to_string(SVType t) {
   switch(t) {
     case SVType::NOTSET:     return "NOTSET";
@@ -190,6 +195,34 @@ BreakPoint::BreakPoint(const SvabaSharedConfig* _sc,
   
 }
 
+// SvABA v8: single-breakend MEI junction -- see BreakPoint.h.
+BreakPoint::BreakPoint(const SvabaSharedConfig* _sc,
+		       const AlignmentFragment* anchor,
+		       bool element_on_right,
+		       int clip_len,
+		       const AlignedContig* alc) : sc(_sc) {
+  svtype = SVType::ASSMB;
+  for (auto const& p : sc->prefixes)
+    allele.try_emplace(p);
+  seq = alc->m_seq;
+  num_align = 2;               // conceptually anchor + element
+  cname = alc->getContigName();
+  contig_len = static_cast<int>(seq.length());
+  me_single = true;
+
+  BreakEnd& an = element_on_right ? b1 : b2;
+  BreakEnd& vi = element_on_right ? b2 : b1;
+  an.transferContigAlignmentData(anchor, element_on_right);
+  vi = an;
+  vi.gr.strand = an.gr.strand == '+' ? '-' : '+';
+  vi.mapq = 0; vi.nm = 0; vi.as = 0; vi.sub = 0;
+  vi.matchlen = clip_len;
+  vi.contig_conf = 1.0;
+  vi.split.clear();
+  set_homologies_insertions();
+  secondary = anchor->m_align->SecondaryFlag();
+}
+
 // make the file string
 std::string BreakPoint::junctionKmer(int window) const {
   // Conservative gates — return "." (the documented "no kmer" sentinel)
@@ -202,7 +235,16 @@ std::string BreakPoint::junctionKmer(int window) const {
   // cpos_on_m_seq() converts b1.cpos / b2.cpos from BAM/genome-forward
   // coords to assembly-native coords matching `seq` (== m_seq), handling
   // flipped contigs.
-  const auto [c1, c2] = cpos_on_m_seq();
+  //
+  // EXCEPT for indels: the indel constructor sets `seq = r->Sequence()`, the
+  // contig in BAM/genome-forward orientation — the same frame b1.cpos is
+  // computed in. Converting with cpos_on_m_seq() there mirrored the position
+  // on flipped contigs, so the "junction" kmer was plain reference sequence
+  // from elsewhere on the contig. The somatic-safety kmer net (KC) then
+  // counted ordinary reference reads in the normal as alt support and
+  // flipped true somatic indels to germline.
+  const auto [c1, c2] = isIndel() ? std::make_pair(b1.cpos, b2.cpos)
+                                  : cpos_on_m_seq();
   if (c1 < 0) return ".";
   (void)c2;  // not used here — see comment below for why we center on c1
 
@@ -379,7 +421,15 @@ std::string BreakPoint::toFileString(const BamHeader& header) const {
     // poly-A/T MEI run length. Both ':'-free so the parser's colon-test for
     // trailing core columns still distinguishes them from per-sample blocks.
      << sep << (repeat_anno.empty() ? "." : repeat_anno)
-     << sep << poly_a_len;
+     << sep << poly_a_len
+    // SvABA2 v7: per-end contig-alignment match length (cols 57-58). Read by
+    // the refilter re-scorer's matchlen / AS-fraction gates; -1 = unset
+    // (indels, DSCRD-only).
+     << sep << b1.matchlen
+     << sep << b2.matchlen
+    // SvABA v8: mobile-element insertion annotation (cols 59-60)
+     << sep << (me_info.empty() ? "." : me_info)
+     << sep << (me_event.empty() ? "." : me_event);
 
   for (const auto& [_,al] : allele)
     ss << sep << al.toFileString(svtype);
@@ -706,10 +756,19 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
     int this_tbuff = T_SPLIT_BUFF;
     int this_nbuff = N_SPLIT_BUFF;
 
-    int rightbreak1 = m_b1_cpos + (j->Tumor() ? this_tbuff : this_nbuff); // read must extend this far right of break1
-    int leftbreak1  = m_b1_cpos - (j->Tumor() ? this_tbuff : this_nbuff); // read must extend this far left of break1
-    int rightbreak2 = m_b2_cpos + (j->Tumor() ? this_tbuff : this_nbuff);
-    int leftbreak2  = m_b2_cpos - (j->Tumor() ? this_tbuff : this_nbuff);
+    // SvABA v8: an MEI junction's element side is shared with every copy of
+    // the element (and its poly-A with every poly-A tract), so a read reaching
+    // only a few bases past the junction into the anchor can come from
+    // anywhere. Require kMeiAnchorOverlap bp on the anchor side (contig-left
+    // for me_side 2, contig-right for me_side 1).
+    constexpr int kMeiAnchorOverlap = 20;
+    const int buff = j->Tumor() ? this_tbuff : this_nbuff;
+    const int lbuff = me_side == 2 ? kMeiAnchorOverlap : buff;
+    const int rbuff = me_side == 1 ? kMeiAnchorOverlap : buff;
+    int rightbreak1 = m_b1_cpos + rbuff; // read must extend this far right of break1
+    int leftbreak1  = m_b1_cpos - lbuff; // read must extend this far left of break1
+    int rightbreak2 = m_b2_cpos + rbuff;
+    int leftbreak2  = m_b2_cpos - lbuff;
 
     std::string contig_qname; // for sanity checking
     // get the alignment position on contig
@@ -822,7 +881,27 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
 	// unique source-fragment count: PCR/optical duplicates share a genomic
 	// start; independent molecules don't. (Marked dups are already dropped at
 	// intake; this catches un-marked ones for the DUPREADS gate.)
-	split_starts.insert(j->Position());
+	//
+	// Use the UNCLIPPED 5' end (strand-aware, as duplicate marking does),
+	// not Position(). Reads that cross a junction whose far side doesn't map
+	// (e.g. a mobile-element insertion, or any one-sided junction) are
+	// soft-clipped there, so every read with the clip on its left starts at
+	// the junction itself: Position() made them look like one molecule and
+	// sent real calls to DUPREADS. Unclipped starts differ per fragment.
+	{
+	  int us = j->Position();
+	  const SeqLib::Cigar cg = j->GetCigar();
+	  if (j->MappedFlag() && cg.size()) {
+	    if (!j->ReverseFlag()) {
+	      if (cg.front().Type() == 'S') us -= static_cast<int>(cg.front().Length());
+	    } else {
+	      us = j->PositionEnd();
+	      if (cg.back().Type() == 'S') us += static_cast<int>(cg.back().Length());
+	      us = -us - 1;   // keep the strands apart
+	    }
+	  }
+	  split_starts.insert(us);
+	}
       }
     }
     
@@ -895,7 +974,10 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
 }
 
 void BreakPoint::checkBlacklist(GRC &grv) {
-  if (grv.CountOverlaps(b1.gr) || grv.CountOverlaps(b2.gr)) {
+  // an MEI's element-side breakend is an arbitrary reference copy of the
+  // element (often in a blacklisted repeat); only the insertion site counts
+  const bool chk1 = me_side != 1, chk2 = me_side != 2;
+  if ((chk1 && grv.CountOverlaps(b1.gr)) || (chk2 && grv.CountOverlaps(b2.gr))) {
     confidence = "BLACKLIST";
     SVABA_TRACE(cname, "TP14 BLACKLIST hit");
   }
@@ -1355,10 +1437,19 @@ void BreakPoint::score_assembly_only() {
   //   if (seq.find(rr) != std::string::npos)
   //     hi_rep = true;
 
-  float as_frac1  = static_cast<float>(b1.as)  / static_cast<float>(b1.matchlen);
-  float sub_frac1 = static_cast<float>(b1.sub) / static_cast<float>(b1.matchlen);  
-  float as_frac2  = static_cast<float>(b2.as)  / static_cast<float>(b2.matchlen);
-  float sub_frac2 = static_cast<float>(b2.sub) / static_cast<float>(b2.matchlen);  
+  // matchlen is -1 when this BreakPoint was hydrated from a bps.txt.gz that
+  // predates the matchlen1/matchlen2 columns (refilter / tovcf on an old dump).
+  // Treat it as unknown: the matchlen and AS-fraction gates below then pass
+  // rather than firing on the sentinel.
+  const int m1 = b1.matchlen >= 0 ? b1.matchlen : UNKNOWN_MATCHLEN;
+  const int m2 = b2.matchlen >= 0 ? b2.matchlen : UNKNOWN_MATCHLEN;
+  float as_frac1  = b1.matchlen > 0 ? static_cast<float>(b1.as)  / static_cast<float>(b1.matchlen) : 1.0f;
+  float sub_frac1 = b1.matchlen > 0 ? static_cast<float>(b1.sub) / static_cast<float>(b1.matchlen) : 0.0f;
+  float as_frac2  = b2.matchlen > 0 ? static_cast<float>(b2.as)  / static_cast<float>(b2.matchlen) : 1.0f;
+  float sub_frac2 = b2.matchlen > 0 ? static_cast<float>(b2.sub) / static_cast<float>(b2.matchlen) : 0.0f;
+  // Contig length: `seq` is not serialized, so a hydrated BreakPoint has it
+  // empty and must use the dumped ctglen column. 0 = unknown (pre-v2 dump).
+  const int ctg_len = seq.empty() ? contig_len : static_cast<int>(seq.length());
   const double min_cc = std::min(b1.contig_conf, b2.contig_conf);
     
   if (local == LocalAlignment::FROM_DISTANT_REGION && svtype != SVType::TSI_LOCAL)  // added this back in v71
@@ -1382,7 +1473,7 @@ void BreakPoint::score_assembly_only() {
     confidence = "DUPREADS";
   else if (homology.length() >= 20 && (span > 1500 || span == -1) && std::max(b1.mapq, b2.mapq) < 60)
     confidence = "NODISC";
-  else if ((int)seq.length() < sc->readlen + 30)
+  else if (ctg_len > 0 && ctg_len < sc->readlen + 30)
     confidence = "TOOSHORT";
   // REMOVED hard read-count gate: `a.split < 7 && (span > 1500 || span == -1)`
   // → NODISC. Whether there are "enough" split reads is the LOD model's job
@@ -1400,16 +1491,16 @@ void BreakPoint::score_assembly_only() {
     confidence = "LOWAS";      
   //else if ((double)aligned_covered / (double)seq.length() < 0.80) // less than 80% of read is covered by some alignment
   //  confidence = "LOWAS";        
-  else if ( (b1.matchlen < 50 && b1.mapq < 60) || (b2.matchlen < 50 && b2.mapq < 60) )
+  else if ( (m1 < 50 && b1.mapq < 60) || (m2 < 50 && b2.mapq < 60) )
     confidence = "LOWMAPQ";
   else if ( std::min(b1.nm, b2.nm) >= 10)
     confidence = "LOWMAPQ";
   // REMOVED hard read-count gate: `a.split <= 3 && span <= 1500` → LOWSPLITSMALL
   // (small SV with few split reads). Read-count sufficiency is the LOD's job
   // (somlod/maxlod), titrated downstream — not a hard PASS veto.
-  else if (b1.gr.chr != b2.gr.chr && std::min(b1.matchlen, b2.matchlen) < 60) // inter-chr, but no disc reads, weird alignment
+  else if (b1.gr.chr != b2.gr.chr && std::min(m1, m2) < 60) // inter-chr, but no disc reads, weird alignment
     confidence = "LOWICSUPPORT";
-  else if (b1.gr.chr != b2.gr.chr && std::max(b1.nm, b2.nm) >= 3 && std::min(b1.matchlen, b2.matchlen) < 150) // inter-chr, but no disc reads, and too many nm
+  else if (b1.gr.chr != b2.gr.chr && std::max(b1.nm, b2.nm) >= 3 && std::min(m1, m2) < 150) // inter-chr, but no disc reads, and too many nm
     confidence = "LOWICSUPPORT";
   // Strong-anchor floor for INTERCHROM assembly-only SVs (no discordant
   // support, two different chromosomes → need a long unique anchor on both
@@ -1419,14 +1510,14 @@ void BreakPoint::score_assembly_only() {
   // intra-chrom SVs whose anchor was merely < 0.6*readlen. Intra-chrom anchor
   // sufficiency is handled by the LOWMATCHLEN gates below (< 40), with read-
   // count adequacy left to the downstream LOD (somlod/maxlod).
-  else if (b1.gr.chr != b2.gr.chr && std::min(b1.matchlen, b2.matchlen) < 0.6 * sc->readlen)
+  else if (b1.gr.chr != b2.gr.chr && std::min(m1, m2) < 0.6 * sc->readlen)
     confidence = "LOWICSUPPORT";
   else if (std::min(b1.mapq, b2.mapq) < 50 && b1.gr.chr != b2.gr.chr) // interchr need good mapq for assembly only
     confidence = "LOWMAPQ";
-  else if (std::min(b1.matchlen, b2.matchlen) < 40 ||
-	   (svtype == SVType::TSI_LOCAL && std::min(b1.matchlen, b2.matchlen) < 100)) // not enough evidence
+  else if (std::min(m1, m2) < 40 ||
+	   (svtype == SVType::TSI_LOCAL && std::min(m1, m2) < 100)) // not enough evidence
     confidence = "LOWMATCHLEN";    
-  else if (std::min(b1.matchlen - homology.length(), b2.matchlen - homology.length()) < 40)
+  else if (std::min(m1, m2) - static_cast<int>(homology.length()) < 40)
     confidence = "LOWMATCHLEN";          
   else if ((/*b1.sub_n && */b1.mapq < 30) || (/*b2.sub_n && */b2.mapq < 30)) 
     confidence = "LOWMAPQ";
@@ -1590,6 +1681,9 @@ void BreakPoint::score_assembly_dscrd() {
   int max_b_mapq = std::max(this_mapq2, dc.mapq2);
 
   const double min_cc = std::min(b1.contig_conf, b2.contig_conf);
+  // see score_assembly_only: -1 = unknown (hydrated from a pre-matchlen dump)
+  const int m1 = b1.matchlen >= 0 ? b1.matchlen : UNKNOWN_MATCHLEN;
+  const int m2 = b2.matchlen >= 0 ? b2.matchlen : UNKNOWN_MATCHLEN;
 
   // NB: the read-count locals that used to live here (total alt-read count,
   // discordant count, split-coverage span, germline flag, event span) were
@@ -1610,7 +1704,7 @@ void BreakPoint::score_assembly_dscrd() {
   //   total_count < 15 && germline && interchrom
   // Evidence sufficiency for assembly+discordant SVs is now the LOD's job
   // (somlod/maxlod), titrated downstream — not a hard PASS veto.
-  else if ( std::min(b1.matchlen, b2.matchlen) < 50 && b1.gr.chr != b2.gr.chr )
+  else if ( std::min(m1, m2) < 50 && b1.gr.chr != b2.gr.chr )
     confidence = "LOWICSUPPORT";
   else if (secondary && getSpan() < 1000) // local alignments are more likely to be false for alignemnts with secondary mappings
     confidence = "SECONDARY";	
@@ -1832,7 +1926,9 @@ void BreakPoint::scoreBreakpoint() {
     svtype == SVType::TSI_GLOBAL; 
 
   // score rearrangements of various kinds
-  if (svtype == SVType::ASSMB || (iscomplex  && (dc.ncount + dc.tcount)==0))
+  if ((me_side == 1 || me_side == 2) && svtype != SVType::DSCRD && svtype != SVType::INDEL)
+    score_mei();
+  else if (svtype == SVType::ASSMB || (iscomplex  && (dc.ncount + dc.tcount)==0))
     score_assembly_only();
   
   else if (svtype == SVType::ASDIS || (iscomplex && (dc.ncount + dc.tcount))) 
@@ -2240,7 +2336,8 @@ std::string BreakPoint::SampleInfo::toFileString(SVType svtype) const {
        << pl.str() << ":"
        << LO << ":"
        << LO_n << ":"
-       << kmer_alt;
+       << kmer_alt << ":"
+       << cigar_near;   // CN: indel CIGARs within 4bp (normal: somatic veto)
   else
     ss << std::setprecision(4)
        << genotype << ":"
@@ -2291,6 +2388,9 @@ void BreakPoint::SampleInfo::FillFromString(const std::string& s,
     // Optional for back-compat with pre-KC bps.txt rows (older files just
     // won't have a 10th field, so this case never fires and kmer_alt stays 0).
     case 10: kmer_alt = std::stoi(val); break;
+    // Indel-only trailing CN (reads with an indel CIGAR within 4bp of this
+    // one). Feeds the normal-side somatic veto, so refilter needs it.
+    case 11: if (svtype == SVType::INDEL) cigar_near = std::stoi(val); break;
     }
   }
 
@@ -2612,32 +2712,47 @@ void BreakPoint::indelCigarCheck(const CigarMapMap& cmap) {
     si.cigar += val;
   }
 
-  int span = getSpan();
-  // for somatic, be extra careful and score "nearby" cigars
-  // so e.g. if the normal has
-  // this is really weird and inefficient way to do this, but should be so fast it's inconsequential
-  char in_del[2] = {'D', 'I'};
+  // "Nearby" CIGAR indels (CN): normal reads carrying the SAME kind of indel
+  // (D vs I) of about the same length (±CIGAR_NEAR_LEN_TOL) within
+  // ±CIGAR_NEAR_BUFFER bp of this one. These are the same event placed a few
+  // bp differently by the aligner (repeat/left-alignment ambiguity), so in the
+  // normal they count as evidence for the variant (somatic veto, see
+  // score_somatic). The exact position+length match is already in `cigar`.
+  //
+  // Until 2.5.1 this matched ANY indel type of ANY length 1..span+4 within
+  // ±4 bp. At homopolymers / microsatellites one or two normal reads with an
+  // unrelated slippage indel are routine, so true somatic indels with zero
+  // normal alt reads were flipped to germline (≈57 lost events on the
+  // 10,917-SV simulation; the main cause of the 2025-09 release's recall
+  // collapse).
+  const int span = getSpan();
+  const bool isdel = insertion.empty();
+  const char kind = isdel ? 'D' : 'I';
   const int CIGAR_NEAR_BUFFER = 4;
-  std::string thischr = std::to_string(b1.gr.chr) + "_";
+  const int CIGAR_NEAR_LEN_TOL = 1;
+  const std::string thischr = std::to_string(b1.gr.chr) + "_";
   for (int i = -CIGAR_NEAR_BUFFER; i <= CIGAR_NEAR_BUFFER; i++) {
-    for (int len = 1; len < (span + 5); len++) {
-      std::string lenst = std::to_string(len);
-      for (int ii = 0; ii < 2; ii++) { // loop I or D
-	char c = in_del[ii];
-	std::string st = thischr + std::to_string(b1.gr.pos1 + i) + "_" + lenst + c;
-	//std::cerr << " cname " << cname << " st " << st << " hash " << hash << " i " << i << " len " << len << " ii " << ii << " span " << span << std::endl;
-
-	if (hash == st)
-	  continue; // don't redo this
-	for (auto& [sample, si] : allele) {
-	  size_t val = cmap.at(sample).count(st) ? cmap.at(sample).at(st) : 0;
-	  si.cigar_near += val;
-	  //	  std::cerr << " sample " << sample << " cname " << cname << " st " << st << " hash " << hash << " val " << val << std::endl;	  
-	}
+    for (int len = std::max(1, span - CIGAR_NEAR_LEN_TOL);
+         len <= span + CIGAR_NEAR_LEN_TOL; len++) {
+      const std::string st = thischr + std::to_string(b1.gr.pos1 + i) + "_" +
+                             std::to_string(len) + kind;
+      if (hash == st)
+        continue; // exact match already counted in `cigar`
+      for (auto& [sample, si] : allele) {
+        auto f = cmap.at(sample).find(st);
+        if (f != cmap.at(sample).end())
+          si.cigar_near += f->second;
       }
     }
   }
-  
+
+  // alt = max(unique supporting qnames, cigar-supported reads). The cigar
+  // counts were only just added above, so recompute alt now: otherwise the
+  // LOD model scores the pre-cigar alt while the bps/VCF AD column prints
+  // max(alt, cigar), and `svaba refilter` (which can only read AD) re-scores
+  // a different count than the run did.
+  for (auto& [sample, si] : allele)
+    si.UpdateAltCounts();
 }
 
 
@@ -2706,6 +2821,10 @@ inline SVType parse_svtype(const std::string& s_in) {
 inline SomaticState parse_somatic(const std::string& s_in) {
     const std::string s = upper(s_in);
     if (s_in == "1") return SomaticState::SOMATIC_LOD;
+    // NOTSET is written for rows that were never somatic-scored (BLACKLIST:
+    // scoreBreakpoint returns before score_somatic). Keep it so refilter /
+    // tovcf round-trip the column instead of turning it into "0".
+    if (s == "NOTSET") return SomaticState::NOTSET;
     return SomaticState::NORMAL_LOD;
 }
 
@@ -2899,6 +3018,37 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
                       tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
                     poly_a_len = to_int_safe(tok[static_cast<size_t>(i)], 0);
                     ++i;
+
+                    // SvABA2 v7: optional cols 57-58 = matchlen1, matchlen2.
+                    // Plain integers (':'-free). Absent in older dumps, which
+                    // leave matchlen at -1 (= unknown; the scorer's matchlen
+                    // gates then pass instead of firing).
+                    if (static_cast<size_t>(i) + 1 < tok.size() &&
+                        tok[static_cast<size_t>(i)].find(':') == std::string::npos &&
+                        tok[static_cast<size_t>(i) + 1].find(':') == std::string::npos) {
+                      b1.matchlen = to_int_safe(tok[static_cast<size_t>(i)], -1);
+                      b2.matchlen = to_int_safe(tok[static_cast<size_t>(i) + 1], -1);
+                      i += 2;
+
+                      // SvABA v8: optional cols 59-60 = me_info, me_event
+                      // (both ':'-free). me_side is recovered from me_info's
+                      // last field so refilter re-scores MEI rows the same way.
+                      if (static_cast<size_t>(i) + 1 < tok.size() &&
+                          tok[static_cast<size_t>(i)].find(':') == std::string::npos &&
+                          tok[static_cast<size_t>(i) + 1].find(':') == std::string::npos) {
+                        const std::string& mi = tok[static_cast<size_t>(i)];
+                        const std::string& me = tok[static_cast<size_t>(i) + 1];
+                        me_info  = (mi == ".") ? std::string() : mi;
+                        me_event = (me == ".") ? std::string() : me;
+                        me_side = 0;
+                        if (!me_info.empty()) {
+                          const auto sl = me_info.find_last_of('/');
+                          if (sl != std::string::npos)
+                            me_side = to_int_safe(me_info.substr(sl + 1), 0);
+                        }
+                        i += 2;
+                      }
+                    }
                   }
                 }
               }
@@ -2973,4 +3123,64 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
         std::cerr << "Warning: BreakPoint parse: " << (rem - nsamples_expected)
                   << " extra trailing token(s) ignored.\n";
     }
+}
+
+// SvABA v8: mobile-element insertion annotation -- see BreakPoint.h.
+void BreakPoint::setMobileElement(int side, const std::string& family, const std::string& name,
+                                  int cstart, int cend, char strand, int polya) {
+  me_side = side;
+  me_info = family + "/" + name + "/" + std::to_string(cstart) + "-" + std::to_string(cend) +
+            "/" + std::string(1, strand) + "/" + std::to_string(polya) + "/" + std::to_string(side);
+}
+
+// SvABA v8: assembly call whose one side is mobile-element sequence (me_side 1
+// or 2). That side's alignment is to an arbitrary reference copy of the
+// element, so its MAPQ / NM / AS / match length / blacklist status say nothing
+// about the call and are not gated; every alignment gate is applied to the
+// anchor (insertion-site) side instead. Read-count sufficiency stays with the
+// LOD model, as for every other SV.
+void BreakPoint::score_mei() {
+  const BreakEnd& an = meAnchor();
+  const int num_split = t.split + n.split;
+  const int ma = an.matchlen >= 0 ? an.matchlen : UNKNOWN_MATCHLEN;
+  const float asf = an.matchlen > 0 ? static_cast<float>(an.as) / static_cast<float>(an.matchlen) : 1.0f;
+  const int ctg_len = seq.empty() ? contig_len : static_cast<int>(seq.length());
+
+  if (an.local == LocalAlignment::FROM_DISTANT_REGION)
+    confidence = "NOLOCAL";
+  else if (num_split > 1 && nsplit_starts >= 0 && nsplit_starts <= 1)
+    confidence = "DUPREADS";
+  else if (ctg_len > 0 && ctg_len < sc->readlen + 30)
+    confidence = "TOOSHORT";
+  else if (an.mapq < 30)
+    confidence = "LOWMAPQ";
+  else if (an.nm >= 10 || asf < 0.8f)
+    confidence = "LOWAS";
+  else if (ma < 40)
+    confidence = "LOWMATCHLEN";
+  else if (an.contig_conf < svaba::kContigConfPassThreshold)
+    confidence = "WEAKCONTIG";
+  else
+    confidence = "PASS";
+}
+
+void BreakPoint::poolSupportInto(std::map<std::string, std::unordered_set<std::string>>& pooled) const {
+  for (const auto& [pref, al] : allele)
+    pooled[pref].insert(al.supporting_reads.begin(), al.supporting_reads.end());
+}
+
+void BreakPoint::setPooledSupport(const std::map<std::string, std::unordered_set<std::string>>& pooled) {
+  for (auto& [pref, al] : allele) {
+    auto it = pooled.find(pref);
+    if (it == pooled.end()) continue;
+    al.supporting_reads = ReadNameSet(it->second.begin(), it->second.end());
+    al.split = static_cast<int>(al.supporting_reads.size());
+    al.UpdateAltCounts();
+  }
+}
+
+void BreakPoint::setTransduction(int src_side, const std::string& src, int len, int polya) {
+  me_side = src_side;
+  me_info = "TD/" + src + "/1-" + std::to_string(len) + "/./" + std::to_string(polya) + "/" +
+            std::to_string(src_side);
 }

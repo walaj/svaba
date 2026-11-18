@@ -45,11 +45,13 @@
 
 #include "gzstream.h"
 #include "SeqLib/BamReader.h"
+#include "SeqLib/RefGenome.h"
 
 #include "BreakPoint.h"
 #include "SvabaLogger.h"
 #include "SvabaOptions.h"
 #include "SvabaOutputWriter.h"
+#include "SvabaPostprocess.h"
 #include "SvabaSharedConfig.h"
 #include "SvabaUtils.h"
 #include "vcf.h"
@@ -60,6 +62,7 @@ struct ToVcfOpts {
   std::string input_file;
   std::string bam;
   std::string analysis_id;
+  std::string reference;    // faidx-indexed FASTA (-G); needed for <DUP> REF
   std::string sv_out;       // explicit path; filled from analysis_id if empty
   std::string indel_out;
   bool        always_bnd   = false;
@@ -73,10 +76,14 @@ struct ToVcfOpts {
   // `bcftools view -i 'INFO/SOMATIC'` picks out confident somatic
   // calls without dragging in marginal ones.
   double      somlod_cutoff = 1.0;
+  // SV maxlod floor, same meaning and default as `svaba postprocess
+  // --sv-maxlod`, so the SV VCF matches the .pass bps files.
+  double      sv_maxlod     = kDefaultSvMaxlod;
+  bool        sv_maxlod_given = false;
 };
 
 constexpr const char* TOVCF_USAGE =
-"Usage: svaba tovcf -i BPS.txt.gz -b BAM -a ID [options]\n"
+"Usage: svaba tovcf -i BPS.txt.gz -b BAM -G REF.fa -a ID [options]\n"
 "\n"
 "  Convert a deduplicated bps.txt.gz into VCFv4.5 output. Emits a SV\n"
 "  VCF and an indel VCF; all calls (somatic+germline) go into one file\n"
@@ -86,6 +93,11 @@ constexpr const char* TOVCF_USAGE =
 "    -i, --input-bps FILE        deduplicated bps.txt.gz\n"
 "    -b, --bam FILE              BAM used to source the chrom name/length table\n"
 "    -a, --id-string STR         analysis id for default output names\n"
+"    -G, --reference-genome FILE faidx-indexed reference FASTA (the one the\n"
+"                                BAMs are aligned to). Supplies SV REF bases:\n"
+"                                records are left-shifted through\n"
+"                                microhomology (CIPOS/CIEND give the range)\n"
+"                                and <DUP>/<INV> POS is a padding base.\n"
 "\n"
 "  Output:\n"
 "        --sv-out FILE           override SV output path\n"
@@ -96,6 +108,9 @@ constexpr const char* TOVCF_USAGE =
 "        --always-bnd            force paired BND for every SV\n"
 "        --qual MODE             missing | maxlod | sum (default: missing)\n"
 "        --somlod N              min INFO/SOMLOD to stamp SOMATIC flag (default 1.0)\n"
+"        --sv-maxlod N           drop SVs with maxlod < N, as postprocess does for\n"
+"                                its .pass files (written as FILTER=LOWSVLOD with\n"
+"                                --include-nonpass). Indels unaffected. [8, recommended]\n"
 "        --include-nonpass       include records with FILTER != PASS\n"
 "        --dedup                 re-run legacy interval-tree dedup on input\n"
 "\n"
@@ -103,7 +118,7 @@ constexpr const char* TOVCF_USAGE =
 "    -v, --verbose\n"
 "    -h, --help\n";
 
-constexpr const char* SHORTOPTS = "hi:b:va:";
+constexpr const char* SHORTOPTS = "hi:b:va:G:";
 
 // Long-only flags are dispatched via the `val` column of longopts; keep
 // these unique across the option surface.
@@ -115,12 +130,14 @@ constexpr int OPT_INCLUDE_NONPASS = 2005;
 constexpr int OPT_DEDUP           = 2006;
 constexpr int OPT_PLAIN           = 2007;
 constexpr int OPT_SOMLOD          = 2008;
+constexpr int OPT_SV_MAXLOD       = 2009;
 
 const struct option LONGOPTS[] = {
   { "help",            no_argument,       nullptr, 'h' },
   { "input-bps",       required_argument, nullptr, 'i' },
   { "bam",             required_argument, nullptr, 'b' },
   { "id-string",       required_argument, nullptr, 'a' },
+  { "reference-genome", required_argument, nullptr, 'G' },
   { "verbose",         no_argument,       nullptr, 'v' },
   { "sv-out",          required_argument, nullptr, OPT_SV_OUT },
   { "indel-out",       required_argument, nullptr, OPT_INDEL_OUT },
@@ -130,6 +147,7 @@ const struct option LONGOPTS[] = {
   { "dedup",           no_argument,       nullptr, OPT_DEDUP },
   { "plain",           no_argument,       nullptr, OPT_PLAIN },
   { "somlod",          required_argument, nullptr, OPT_SOMLOD },
+  { "sv-maxlod",       required_argument, nullptr, OPT_SV_MAXLOD },
   { nullptr, 0, nullptr, 0 }
 };
 
@@ -154,6 +172,7 @@ ToVcfOpts parse_cli(int argc, char** argv) {
       case 'i': o.input_file  = optarg ? optarg : ""; break;
       case 'b': o.bam          = optarg ? optarg : ""; break;
       case 'a': o.analysis_id  = optarg ? optarg : ""; break;
+      case 'G': o.reference    = optarg ? optarg : ""; break;
       case 'v': o.verbose      = 1; break;
       case OPT_SV_OUT:          o.sv_out    = optarg ? optarg : ""; break;
       case OPT_INDEL_OUT:       o.indel_out = optarg ? optarg : ""; break;
@@ -172,6 +191,18 @@ ToVcfOpts parse_cli(int argc, char** argv) {
         }
         break;
       }
+      case OPT_SV_MAXLOD: {
+        try {
+          o.sv_maxlod = std::stod(optarg ? optarg : "");
+        } catch (const std::exception&) {
+          std::cerr << "ERROR: --sv-maxlod expects a number (recommended: "
+                    << kDefaultSvMaxlod << "; got '" << (optarg ? optarg : "")
+                    << "')\n";
+          std::exit(EXIT_FAILURE);
+        }
+        o.sv_maxlod_given = true;
+        break;
+      }
       default: die = true; break;
     }
   }
@@ -186,6 +217,13 @@ ToVcfOpts parse_cli(int argc, char** argv) {
     }
     if (o.analysis_id.empty()) {
       std::cerr << "ERROR: -a / --id-string is required\n"; die = true;
+    }
+    if (o.reference.empty()) {
+      std::cerr << "ERROR: -G / --reference-genome is required (SV records are\n"
+                   "       left-shifted through microhomology and symbolic\n"
+                   "       <DUP>/<INV> use a padding base, so REF bases come from\n"
+                   "       the reference)\n";
+      die = true;
     }
   }
 
@@ -216,10 +254,20 @@ void runToVCF(int argc, char** argv) {
 
   const ToVcfOpts o = parse_cli(argc, argv);
 
+  // Always state the SV threshold (same wording as postprocess).
+  if (o.sv_maxlod_given)
+    std::cerr << "svaba tovcf: SV maxlod cutoff = " << o.sv_maxlod
+              << " (--sv-maxlod; recommended " << kDefaultSvMaxlod << ")\n";
+  else
+    std::cerr << "svaba tovcf: --sv-maxlod not given; using the recommended "
+              << "SV maxlod cutoff of " << kDefaultSvMaxlod
+              << " (lower = more sensitive, higher = more specific)\n";
+
   if (o.verbose > 0) {
     std::cerr << "svaba tovcf:\n"
               << "  input:       " << o.input_file  << "\n"
               << "  bam:         " << o.bam         << "\n"
+              << "  reference:   " << (o.reference.empty() ? "(none)" : o.reference) << "\n"
               << "  sv-out:      " << o.sv_out      << "\n"
               << "  indel-out:   " << o.indel_out   << "\n"
               << "  qual:        "
@@ -246,6 +294,30 @@ void runToVCF(int argc, char** argv) {
     std::exit(EXIT_FAILURE);
   }
   const SeqLib::BamHeader hdr = bwalker.Header();
+
+  // ---- 1b. Load the reference index (symbolic <DUP> REF bases) ----------
+  SeqLib::RefGenome ref;
+  if (!o.reference.empty()) {
+    if (!SeqLib::read_access_test(o.reference) ||
+        !ref.LoadIndex(o.reference)) {
+      std::cerr << "ERROR: cannot load reference " << o.reference
+                << " (needs a samtools faidx .fai index)\n";
+      std::exit(EXIT_FAILURE);
+    }
+    // Guard against a reference that doesn't match the BAM: every BAM contig
+    // with svaba calls must exist in the FASTA. Check the first contig only
+    // (cheap) — a full mismatch shows up there.
+    if (hdr.NumSequences() > 0) {
+      try {
+        (void)ref.QueryRegion(hdr.IDtoName(0), 0, 0);
+      } catch (const std::exception&) {
+        std::cerr << "ERROR: reference " << o.reference << " has no contig '"
+                  << hdr.IDtoName(0) << "' (first contig of " << o.bam
+                  << "); is it the genome the BAM was aligned to?\n";
+        std::exit(EXIT_FAILURE);
+      }
+    }
+  }
 
   // ---- 2. Read bps.txt.gz header and discover sample prefixes ----------
   //
@@ -298,7 +370,7 @@ void runToVCF(int argc, char** argv) {
   VCFHeader base_header;
   base_header.filedate  = svabaUtils::fileDateString();
   base_header.source    = "svaba tovcf " + o.input_file;
-  base_header.reference = "";
+  base_header.reference = o.reference;
 
   // contig lines: chrom + length from the BAM
   for (int i = 0; i < hdr.NumSequences(); ++i) {
@@ -345,6 +417,8 @@ void runToVCF(int argc, char** argv) {
                                        : SvFormat::SYMBOLIC_WHEN_OBVIOUS;
   vcf.include_nonpass   = o.include_nonpass;
   vcf.somatic_threshold = o.somlod_cutoff;
+  vcf.sv_maxlod         = o.sv_maxlod;
+  vcf.ref_genome        = o.reference.empty() ? nullptr : &ref;
   // vcf.skip_dedup is already set from the ctor param above.
 
   // ---- 5. Emit --------------------------------------------------------

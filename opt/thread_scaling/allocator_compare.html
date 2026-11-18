@@ -1,0 +1,160 @@
+<title>svaba allocator scaling</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; headline numbers, then a 2x2 grid of small charts, then the raw table. */
+:root{
+  --page:#f9f9f7; --surface:#fcfcfb; --ink:#0b0b0b; --ink-2:#52514e; --muted:#898781;
+  --grid:#e1e0d9; --axis:#c3c2b7; --ring:rgba(11,11,11,0.10);
+  --jem:#2a78d6; --glibc:#eb6834;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){color-scheme:dark;
+    --page:#0d0d0d; --surface:#1a1a19; --ink:#f0efec; --ink-2:#c3c2b7; --muted:#898781;
+    --grid:#2c2c2a; --axis:#383835; --ring:rgba(255,255,255,0.10); --jem:#3987e5; --glibc:#d95926;}
+}
+:root[data-theme="dark"]{color-scheme:dark;
+  --page:#0d0d0d; --surface:#1a1a19; --ink:#f0efec; --ink-2:#c3c2b7; --muted:#898781;
+  --grid:#2c2c2a; --axis:#383835; --ring:rgba(255,255,255,0.10); --jem:#3987e5; --glibc:#d95926;}
+
+body{background:var(--page);color:var(--ink);font:15px/1.55 var(--sans);
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:32px 48px}
+main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:28px}
+h1{font-size:26px;font-weight:600;margin:0;text-wrap:balance;letter-spacing:-0.01em}
+h2{font-size:15px;font-weight:600;margin:0}
+p{margin:0;max-width:68ch;color:var(--ink-2)}
+.eyebrow{font:500 12px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+header{display:flex;flex-direction:column;gap:10px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.tile{background:var(--surface);border:1px solid var(--ring);border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;gap:4px}
+.tile .v{font:600 26px/1.1 var(--sans);font-variant-numeric:tabular-nums}
+.tile .k{font-size:13px;color:var(--ink-2)}
+.legend{display:flex;gap:20px;flex-wrap:wrap;font-size:13px;color:var(--ink-2)}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.sw{width:18px;height:2px;border-radius:2px;display:inline-block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:16px}
+figure{margin:0;background:var(--surface);border:1px solid var(--ring);border-radius:8px;padding:14px 14px 8px;display:flex;flex-direction:column;gap:6px;position:relative}
+figcaption{font-size:13px;color:var(--ink-2)}
+svg{width:100%;height:auto;display:block;overflow:visible}
+svg text{font:11px var(--mono);fill:var(--muted)}
+svg .lab{font:500 11px var(--mono)}
+.tip{position:absolute;pointer-events:none;background:var(--page);border:1px solid var(--ring);border-radius:6px;padding:6px 9px;font:12px/1.45 var(--mono);color:var(--ink);white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.tip b{font-weight:500}
+.tablewrap{overflow-x:auto;background:var(--surface);border:1px solid var(--ring);border-radius:8px}
+table{border-collapse:collapse;width:100%;font:13px/1.4 var(--mono);font-variant-numeric:tabular-nums}
+th,td{padding:6px 10px;text-align:right;border-bottom:1px solid var(--grid);white-space:nowrap}
+th{font-weight:500;color:var(--ink-2);background:var(--surface);position:sticky;top:0}
+td:first-child,th:first-child{text-align:left}
+tr:last-child td{border-bottom:0}
+.notes{display:flex;flex-direction:column;gap:8px}
+.notes p{font-size:14px}
+code{font:13px var(--mono)}
+</style>
+
+<main>
+  <header>
+    <div class="eyebrow">svaba 80431c2 · chr17 tumor/normal · 2×8-core Xeon, 32 vCPU</div>
+    <h1>glibc malloc vs jemalloc, 4 to 32 threads</h1>
+    <p>Same binary source, same BAMs, region, reference and blacklist. The only difference is the allocator. Breakpoint output matches between the two runs (about 104,000 rows at every thread count).</p>
+  </header>
+
+  <section class="tiles" id="tiles"></section>
+
+  <div class="legend">
+    <span><i class="sw" style="background:var(--jem)"></i>jemalloc (LD_PRELOAD via <code>svaba_jemalloc</code>, run 2026-11-14)</span>
+    <span><i class="sw" style="background:var(--glibc)"></i>glibc malloc (default build, run 2026-11-16)</span>
+  </div>
+
+  <section class="grid">
+    <figure><h2>Wall time</h2><figcaption>seconds, lower is better</figcaption><svg id="c-wall"></svg></figure>
+    <figure><h2>glibc slowdown</h2><figcaption>glibc wall time over jemalloc wall time, minus 1</figcaption><svg id="c-slow"></svg></figure>
+    <figure><h2>Total CPU time</h2><figcaption>core-hours (user + sys)</figcaption><svg id="c-cpu"></svg></figure>
+    <figure><h2>Peak memory</h2><figcaption>max RSS, GiB</figcaption><svg id="c-rss"></svg></figure>
+  </section>
+
+  <section class="notes">
+    <h2>What it shows</h2>
+    <p>With glibc, wall time stops improving at 16 threads and sits near 360 s through 24 threads. jemalloc keeps getting faster all the way to 32 threads. The gap grows with thread count: 5% at 4 threads, 13% at 16, 27% at 24.</p>
+    <p>glibc system time climbs from about 140 s to 555 s between 4 and 24 threads, while jemalloc stays between 80 and 190 s. That matches the arena-lock and <code>malloc_trim</code> waits seen in the gdb stack snapshot of the HG008 run.</p>
+    <p>Memory is about the same for both allocators: roughly 5.5 GiB fixed plus 0.55 GiB per thread.</p>
+    <p>The glibc runs at 26 to 32 threads jump to about 300 s. This is a single run per point, so treat the exact shape above 24 threads as noisy.</p>
+  </section>
+
+  <section class="notes">
+    <h2>All runs</h2>
+    <div class="tablewrap"><table id="tbl"></table></div>
+    <p style="font-size:13px">Sources: <code>/mnt/wgs/svaba_bench/thread_scaling.tsv</code> (jemalloc) and <code>/mnt/wgs/svaba_alloc/sweep_glibc/thread_scaling.tsv</code> (glibc). Blacklist for both: the 707,578-region <code>tracks/hg38.combined_blacklist.bed</code> as of 7ceb09b.</p>
+  </section>
+</main>
+
+<script>
+const JEM=[[4,1059.04,4088.17,82.05,8215620,104038],[6,731.22,4178.92,78.89,9355304,104104],[8,559.93,4212.41,85.49,10597512,103975],[10,462.22,4270.15,94.63,11703304,104026],[12,402.18,4360.11,106.26,12839764,104059],[14,361.02,4496.35,119.42,14228240,104045],[16,319.79,4542.86,124.18,15244648,104018],[18,310.06,4834.06,145.26,16238948,104031],[20,293.56,5098.33,154.60,17263004,103990],[22,284.08,5375.37,161.16,18818336,103987],[24,280.31,5612.29,173.15,19826476,104003],[26,265.30,5755.36,175.06,21179788,104055],[28,258.30,6076.26,176.15,21939404,104120],[30,256.91,6218.86,188.01,22166756,104076],[32,247.92,6415.01,161.11,22698284,104136]];
+const GLI=[[4,1117.69,4233.51,142.78,8417672,104077],[6,762.31,4263.47,138.72,9804916,104075],[8,585.38,4291.94,141.51,11014868,104026],[10,485.68,4369.02,155.76,12253188,104015],[12,427.38,4491.94,185.05,13514644,103949],[14,384.29,4614.09,210.96,15032932,104058],[16,361.54,4763.36,257.90,16293448,104039],[18,358.80,5114.55,362.17,17408604,103895],[20,364.51,5354.34,484.63,18635988,104027],[22,361.02,5506.06,548.56,19906464,104051],[24,356.37,5761.46,554.81,21036828,104055],[26,299.61,6023.78,351.25,22554992,104088],[28,299.29,6250.21,381.05,23054272,104049],[30,305.07,6396.01,388.77,23616872,104051],[32,320.31,6434.96,466.62,23875220,104100]];
+const rows=(d)=>d.map(r=>({p:r[0],wall:r[1],user:r[2],sys:r[3],cpuh:(r[2]+r[3])/3600,rss:r[4]/1048576,bps:r[5]}));
+const J=rows(JEM),G=rows(GLI);
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt=(v,d=0)=>v.toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
+
+// headline tiles
+const at=(a,p)=>a.find(r=>r.p===p);
+const tiles=[
+  [`+${fmt((at(G,16).wall/at(J,16).wall-1)*100)}%`,'glibc wall time at 16 threads'],
+  [`+${fmt((at(G,24).wall/at(J,24).wall-1)*100)}%`,'glibc wall time at 24 threads'],
+  [`${fmt(Math.min(...J.map(r=>r.wall)))} s`,'fastest jemalloc run (32 threads)'],
+  [`${fmt(Math.min(...G.map(r=>r.wall)))} s`,'fastest glibc run (28 threads)'],
+];
+document.getElementById('tiles').innerHTML=tiles.map(([v,k])=>`<div class="tile"><span class="v">${v}</span><span class="k">${k}</span></div>`).join('');
+
+// table
+const tb=document.getElementById('tbl');
+tb.innerHTML='<thead><tr><th>threads</th><th>wall jem (s)</th><th>wall glibc (s)</th><th>glibc slower</th><th>sys jem (s)</th><th>sys glibc (s)</th><th>CPU jem (h)</th><th>CPU glibc (h)</th><th>RSS jem (GiB)</th><th>RSS glibc (GiB)</th><th>bps jem</th><th>bps glibc</th></tr></thead><tbody>'+
+ J.map((j,i)=>{const g=G[i];return `<tr><td>${j.p}</td><td>${fmt(j.wall,1)}</td><td>${fmt(g.wall,1)}</td><td>${fmt((g.wall/j.wall-1)*100,1)}%</td><td>${fmt(j.sys)}</td><td>${fmt(g.sys)}</td><td>${fmt(j.cpuh,2)}</td><td>${fmt(g.cpuh,2)}</td><td>${fmt(j.rss,1)}</td><td>${fmt(g.rss,1)}</td><td>${fmt(j.bps)}</td><td>${fmt(g.bps)}</td></tr>`}).join('')+'</tbody>';
+
+// small line chart
+function chart(id,series,{yfmt=v=>fmt(v),ymin=null,unit=''}={}){
+  const svg=document.getElementById(id),W=480,H=250,m={l:52,r:58,t:10,b:34};
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
+  const xs=[4,32],all=series.flatMap(s=>s.data.map(d=>d.y));
+  let lo=ymin!==null?ymin:Math.min(...all),hi=Math.max(...all);
+  const nice=(span)=>{const e=Math.pow(10,Math.floor(Math.log10(span/4)));return [1,2,2.5,5,10].map(k=>k*e).find(s=>span/s<=5)};
+  const step=nice(hi-lo||1); lo=Math.floor(lo/step)*step; hi=Math.ceil(hi/step)*step;
+  const X=x=>m.l+(x-xs[0])/(xs[1]-xs[0])*(W-m.l-m.r), Y=y=>H-m.b-(y-lo)/(hi-lo)*(H-m.t-m.b);
+  let s='';
+  for(let v=lo;v<=hi+1e-9;v+=step){s+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="${css('--grid')}" stroke-width="1"/><text x="${m.l-8}" y="${Y(v)+4}" text-anchor="end">${yfmt(v)}</text>`}
+  [4,8,12,16,20,24,28,32].forEach(x=>{s+=`<text x="${X(x)}" y="${H-m.b+18}" text-anchor="middle">${x}</text>`});
+  s+=`<line x1="${m.l}" x2="${W-m.r}" y1="${H-m.b}" y2="${H-m.b}" stroke="${css('--axis')}"/>`;
+  s+=`<text x="${(m.l+W-m.r)/2}" y="${H-2}" text-anchor="middle">threads (-p)</text>`;
+  s+=`<line x1="${X(16)}" x2="${X(16)}" y1="${m.t}" y2="${H-m.b}" stroke="${css('--axis')}" stroke-dasharray="3 3"/><text x="${X(16)+4}" y="${m.t+10}">16 physical cores</text>`;
+  series.forEach(se=>{
+    const c=css(se.color);
+    s+=`<path d="${se.data.map((d,i)=>(i?'L':'M')+X(d.x)+' '+Y(d.y)).join('')}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round"/>`;
+    se.data.forEach(d=>{s+=`<circle cx="${X(d.x)}" cy="${Y(d.y)}" r="3" fill="${c}" stroke="${css('--surface')}" stroke-width="1.5"/>`});
+    const last=se.data[se.data.length-1];
+    if(se.label) s+=`<text class="lab" x="${X(last.x)+8}" y="${Y(last.y)+4+(se.dy||0)}" style="fill:${css('--ink-2')}">${se.label}</text>`;
+  });
+  s+=`<line class="xh" y1="${m.t}" y2="${H-m.b}" stroke="${css('--muted')}" stroke-width="1" visibility="hidden"/><rect x="${m.l}" y="${m.t}" width="${W-m.l-m.r}" height="${H-m.t-m.b}" fill="transparent" class="hit"/>`;
+  svg.innerHTML=s;
+  const fig=svg.parentElement; let tip=fig.querySelector('.tip'); if(!tip){tip=document.createElement('div');tip.className='tip';tip.hidden=true;fig.appendChild(tip)}
+  const hit=svg.querySelector('.hit'),xh=svg.querySelector('.xh');
+  hit.addEventListener('pointermove',e=>{
+    const r=svg.getBoundingClientRect(),px=(e.clientX-r.left)/r.width*W;
+    const xv=xs[0]+(px-m.l)/(W-m.l-m.r)*(xs[1]-xs[0]); const p=Math.min(32,Math.max(4,Math.round(xv/2)*2));
+    xh.setAttribute('x1',X(p));xh.setAttribute('x2',X(p));xh.setAttribute('visibility','visible');
+    tip.innerHTML=`<b>${p} threads</b><br>`+series.map(se=>{const d=se.data.find(q=>q.x===p);return `<span style="color:${css(se.color)}">●</span> ${se.name}: ${yfmt(d.y)}${unit}`}).join('<br>');
+    tip.hidden=false; const fr=fig.getBoundingClientRect(); let left=e.clientX-fr.left+14; if(left>fr.width-170) left=e.clientX-fr.left-180; tip.style.left=left+'px'; tip.style.top=(e.clientY-fr.top-10)+'px';
+  });
+  hit.addEventListener('pointerleave',()=>{tip.hidden=true;xh.setAttribute('visibility','hidden')});
+}
+function draw(){
+  const ser=(key,f=v=>v)=>[{name:'jemalloc',color:'--jem',label:'jemalloc',data:J.map(r=>({x:r.p,y:f(r[key])}))},{name:'glibc',color:'--glibc',label:'glibc',data:G.map(r=>({x:r.p,y:f(r[key])}))}];
+  const w=ser('wall'); w[0].dy=8; w[1].dy=-4; chart('c-wall',w,{unit:' s'});
+  chart('c-slow',[{name:'glibc slower by',color:'--glibc',data:J.map((j,i)=>({x:j.p,y:(G[i].wall/j.wall-1)*100}))}],{ymin:0,yfmt:v=>fmt(v)+'%'});
+  const c=ser('cpuh'); c[0].dy=8; c[1].dy=-4; chart('c-cpu',c,{yfmt:v=>fmt(v,1),unit:' h'});
+  const r=ser('rss'); r[0].dy=8; r[1].dy=-4; chart('c-rss',r,{ymin:0,yfmt:v=>fmt(v,0),unit:' GiB'});
+}
+draw();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',draw);
+new MutationObserver(draw).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+</script>

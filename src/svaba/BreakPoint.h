@@ -122,6 +122,15 @@ public:
   BreakPoint(const AlignmentFragment* f,
 	     const int idx, // index for which indel on this f alignment we are making
 	     const SvabaSharedConfig* _sc);  
+  // SvABA v8: single-breakend MEI junction from a single-alignment contig whose
+  // soft-clipped end is element sequence (see AlignedContig::annotateMobileElements).
+  // The element side is virtual: it copies the anchor's position (the bps row
+  // has pos1 == pos2) and gets MAPQ 0; me_side marks it.
+  BreakPoint(const SvabaSharedConfig* _sc,
+	     const AlignmentFragment* anchor,
+	     bool element_on_right,
+	     int clip_len,
+	     const AlignedContig* alc);
 
   // for readback from file
   BreakPoint(const std::string &line,
@@ -157,7 +166,8 @@ public:
 		       "somatic\tsomlod\tmaxlod\tdbsnp\tcontig_conf1\tcontig_conf2\t"
 		       "cpos1\tcpos2\tlmatch\trmatch\tscov1\tscov2\t"
 		       "local1\tlocal2\tctglen\tflipped\t"
-		       "bp_id\tjxn_kmer\tdisc_cluster\trepeat_anno\tpoly_a"
+		       "bp_id\tjxn_kmer\tdisc_cluster\trepeat_anno\tpoly_a\t"
+		       "matchlen1\tmatchlen2\tme_info\tme_event"
 		       );
   }
   
@@ -196,6 +206,37 @@ public:
   // of retrotransposition / processed-pseudogene insertion (MEI). 0 when no
   // insertion. Derived from `insertion`, so it round-trips for free.
   int poly_a_len = 0;
+
+  // SvABA v8: mobile-element insertion (MEI) annotation, bps cols 59-60.
+  //   me_side  0 = none; 1 / 2 = that breakend's contig fragment is
+  //            mobile-element sequence (its genomic position is just one of
+  //            the element's many reference copies, not a locus); 3 = both
+  //            ends are anchored and the inserted sequence between them is
+  //            the element (a fully assembled insertion).
+  //   me_info  "FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE" ('/'-delimited,
+  //            ':'-free for the parser's colon test): consensus range hit
+  //            (1-based), element strand relative to the reference at the
+  //            anchor, poly-A/T run at the junction, me_side. "" = none.
+  //   me_event shared id of the rows that are junctions of one insertion
+  //            (same site, set in SvabaRegionProcessor). "" = none.
+  int me_side = 0;
+  std::string me_info, me_event;
+  // element side was confidently placed (MAPQ >= 20): kept only if it joins
+  // an unambiguous element junction's event (not serialized)
+  bool me_tentative = false;
+  // single-breakend MEI row: one anchor + an element soft clip that BWA did not
+  // place (the bps row has pos1 == pos2; not serialized as a flag)
+  bool me_single = false;
+  // junction-adjacent element-side contig sequence (not serialized)
+  std::string me_seq;
+  void setMobileElement(int side, const std::string& family, const std::string& name,
+                        int cstart, int cend, char strand, int polya);
+  // 3' transduction junction: `src_side` is the source-flank breakend, `src`
+  // names the source locus ("chr_pos" or "chr_lo-hi"), `len` the transduced
+  // length when both source ends are known (else 0). me_info family "TD".
+  void setTransduction(int src_side, const std::string& src, int len, int polya);
+  // the breakend whose genomic position is meaningful (the insertion site)
+  const BreakEnd& meAnchor() const { return me_side == 1 ? b2 : b1; }
 
   // SvABA2.0: unique stable identifier for this BreakPoint, assigned
   // exactly once per BP in SvabaRegionProcessor::process() via
@@ -425,6 +466,12 @@ public:
   }
   
   void score_dscrd(); 
+  void score_mei();
+  // SvABA v8: event-level read support for MEI junction rows (see
+  // SvabaRegionProcessor): add this row's per-sample supporting reads to
+  // `pooled`, then adopt the pooled sets as this row's split support.
+  void poolSupportInto(std::map<std::string, std::unordered_set<std::string>>& pooled) const;
+  void setPooledSupport(const std::map<std::string, std::unordered_set<std::string>>& pooled);
   void score_assembly_only();
   void score_assembly_dscrd();
   void score_indel(); 

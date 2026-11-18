@@ -2,6 +2,7 @@
 #include "SvabaUtils.h"
 #include "ContigAlignmentScore.h"
 #include "R2CDatabase.h"
+#include "MobileElement.h"
 
 #include <cctype>
 #include <iomanip>
@@ -94,6 +95,9 @@ AlignedContig::AlignedContig(BamRecordPtrVector& bav,
   
   // get rearrangement breaks out of it
   setMultiMapBreakPairs();
+
+  // SvABA v8: tag mobile-element insertion junctions (before blacklist/scoring)
+  annotateMobileElements();
   
   // filter indels that land too close to a multi-map break
   //filterIndelsAtMultiMapSites(5);
@@ -688,4 +692,194 @@ int AlignedContig::getMinMapq() const {
 
 void AlignedContig::AddAlignedRead(svabaReadPtr& br) {
   m_bamreads.push_back(br);
+}
+
+// SvABA v8: mobile-element insertion recognition (see BreakPoint::me_side).
+//
+// Each fragment's contig segment is matched against the element consensus
+// index. A fragment whose segment is mostly element sequence is an "element
+// fragment": its genomic placement is just one of the element's many reference
+// copies. A local break joining an element fragment to a non-element (anchor)
+// fragment is an MEI junction at the anchor; a break between two anchors whose
+// inserted sequence is element sequence (or that spans element fragments, for
+// the global A-C break of an A-ME-C contig) is a fully assembled insertion.
+// The poly-A/T run measured at the junction (on the element side, plus any
+// unaligned inserted bases) marks the element's 3' end.
+void AlignedContig::annotateMobileElements() {
+  if (!sc || !sc->me_index || m_frag_v.empty()) return;
+  const auto& ix = *sc->me_index;
+  using svaba::MobileElementIndex;
+  const int L = static_cast<int>(m_seq.size());
+  const int nf = static_cast<int>(m_frag_v.size());
+  auto clampsv = [&](int a, int b) {
+    a = std::max(0, std::min(L, a)); b = std::max(a, std::min(L, b));
+    return std::string_view(m_seq.data() + a, b - a);
+  };
+  // element strand relative to the reference at the anchor: m_seq runs along
+  // the anchor's + strand unless the anchor fragment is flipped
+  auto strand_of = [](bool hit_rev, const AlignmentFragment& anchor) {
+    return (hit_rev != anchor.flipped) ? '-' : '+';
+  };
+  // is `seg` element sequence? The chained hit plus any poly-A/T tail at
+  // either end must cover at least half of it (or 100 bp). Behind a poly-A
+  // tail of >= 10 (an insertion's 3' junction) only a short stretch of the
+  // element's 3' end may be on the contig, so the bases before the tail get
+  // a relaxed query (3 colinear 13-mers over >= 16 bp; still ~1e-8 by chance).
+  auto element_hit = [&](std::string_view seg, svaba::MEHit& h) {
+    const int n = static_cast<int>(seg.size());
+    const int pa_s = MobileElementIndex::polyARunAtEnd(seg, false);
+    const int pa_e = MobileElementIndex::polyARunAtEnd(seg, true);
+    const int pa = std::max(pa_s, pa_e);
+    h = ix.query(seg);
+    if (!h.ok() && pa >= 10) {
+      const auto core = pa_e >= pa_s ? seg.substr(0, n - pa_e) : seg.substr(pa_s);
+      h = ix.query(core, 3, 16);
+      if (h.ok() && pa_s > pa_e) { h.q_start += pa_s; h.q_end += pa_s; }
+    }
+    if (!h.ok()) return false;
+    const int cov = std::min(n, h.q_end - h.q_start + pa);
+    return cov >= 0.5 * n || cov >= 100;
+  };
+
+  // classify fragments: ANCHOR (unique, placeable), ME (element sequence) or
+  // JUNK (short / low-MAPQ, e.g. a 20 bp poly-A or TSD scrap BWA placed
+  // somewhere); runs of ME/JUNK between anchors are one element block.
+  // An element fragment must also be NOT confidently placed (MAPQ <
+  // kMeMaxMapq): inserted element sequence is near-identical to many
+  // reference copies, so BWA can't place it, whereas a confidently placed
+  // repeat copy is a real locus -- an ordinary SV whose breakend falls in a
+  // reference L1/Alu/SVA (measured: true MEI element sides MAPQ <= 13; SVs
+  // breaking in a reference repeat 25-60, nearly all with discordant support).
+  // A confidently placed fragment that IS element sequence is kept as a
+  // tentative element fragment (placed_me): it is either a real locus or a
+  // short element end (e.g. an Alu 3' end + poly-A at an insertion's 3'
+  // junction) that BWA happened to place. SvabaRegionProcessor keeps such a
+  // junction only if an unambiguous element junction shares its site.
+  constexpr int kMeMaxMapq = 20;
+  constexpr int kMeLocalDist = 1000000;   // random placement this close: ~3e-4
+  enum Cls { ANCHOR, ME, JUNK };
+  std::vector<Cls> cls(nf, JUNK);
+  std::vector<char> placed_me(nf, 0);
+  for (int i = 0; i < nf; ++i) {
+    const auto& f = m_frag_v[i];
+    const int len = std::min(L, f.break2) - std::max(0, f.break1);
+    const int mq = f.m_align->MapQuality();
+    svaba::MEHit h;
+    const bool elem = len >= 30 && element_hit(clampsv(f.break1, f.break2), h);
+    if (elem && mq < kMeMaxMapq) cls[i] = ME;
+    else if (elem && len < 150) { cls[i] = ME; placed_me[i] = 1; }
+    else if (mq >= 20 && len >= 40) cls[i] = ANCHOR;   // score_mei still needs 30 to PASS
+  }
+
+  // a fully assembled insertion: both anchors at one site (a TSD apart)
+  auto one_site = [](const BreakPoint& b) {
+    return b.b1.gr.chr == b.b2.gr.chr && std::abs(b.b1.gr.pos1 - b.b2.gr.pos1) <= 100;
+  };
+
+  // set per element block that becomes an MEI junction (firm, not local);
+  // distant-read recovery skips these fragments
+  m_frag_is_me.assign(nf, 0);
+
+  // annotate the break between anchor frag `a` and element block [lo, hi]
+  auto annotate_block = [&](BreakPoint& bp, int a, int lo, int hi, bool block_left) {
+    bool has_me = false, firm = false;
+    const auto& A = m_frag_v[a];
+    for (int j = lo; j <= hi; ++j) {
+      has_me |= (cls[j] == ME);
+      firm |= (cls[j] == ME && !placed_me[j]);
+      // BWA scatters an unplaceable inserted element over the genome's copies
+      // at random; landing within kMeLocalDist of the anchor on its own
+      // chromosome means the "element" fragment is the real partner locus of
+      // a local SV (e.g. a deletion ending in a nearby reference L1/Alu)
+      const auto& r = *m_frag_v[j].m_align;
+      if (cls[j] == ME && r.ChrID() == A.m_align->ChrID() &&
+          std::abs(r.Position() - A.m_align->Position()) < kMeLocalDist)
+        return;
+    }
+    if (!has_me) return;
+    // block sequence incl. unaligned bases up to the anchor (poly-A often sits there)
+    const auto blk = block_left ? clampsv(m_frag_v[lo].break1, A.break1)
+                                : clampsv(A.break2, m_frag_v[hi].break2);
+    svaba::MEHit h;
+    if (!element_hit(blk, h)) h = ix.query(blk);   // fall back to any hit in the block
+    if (!h.ok()) return;
+    const int pa = MobileElementIndex::polyARunAtEnd(blk, block_left);
+    bp.setMobileElement(block_left ? 1 : 2, ix.family(h.elem), ix.name(h.elem),
+                        h.c_start + 1, h.c_end, strand_of(h.rev, A), pa);
+    bp.me_tentative = !firm;
+    if (firm)
+      for (int j = lo; j <= hi; ++j) if (cls[j] == ME) m_frag_is_me[j] = 1;
+    // junction-adjacent element sequence (<= 200 bp) for the local-reference test
+    bp.me_seq = std::string(block_left ? blk.substr(blk.size() > 200 ? blk.size() - 200 : 0) : blk.substr(0, 200));
+  };
+
+  // single-alignment contig whose soft-clipped end is element sequence: a
+  // junction whose element side BWA didn't place at all. Same evidence as a
+  // two-fragment element junction (verified element sequence beside a unique
+  // anchor, reads crossing it), so it is scored the same way, as a
+  // single-breakend row. (MEI sim: one, an SVA with no other junction contig;
+  // main test suite: none.)
+  if (nf == 1) {
+    const auto& f = m_frag_v[0];
+    const int len = std::min(L, f.break2) - std::max(0, f.break1);
+    if (f.m_align->MapQuality() < 20 || len < 40) return;
+    for (const bool right : {false, true}) {
+      const auto clip = right ? clampsv(f.break2, L) : clampsv(0, f.break1);
+      if (clip.size() < 20) continue;
+      svaba::MEHit h;
+      if (!element_hit(clip, h)) continue;
+      const int pa = MobileElementIndex::polyARunAtEnd(clip, right ? false : true);
+      auto bp = std::make_shared<BreakPoint>(sc, &f, right, static_cast<int>(clip.size()), this);
+      bp->setMobileElement(right ? 2 : 1, ix.family(h.elem), ix.name(h.elem),
+                           h.c_start + 1, h.c_end, strand_of(h.rev, f), pa);
+      bp->me_seq = std::string(right ? clip.substr(0, 200) : clip.substr(clip.size() > 200 ? clip.size() - 200 : 0));
+      m_local_breaks.push_back(bp);
+    }
+    return;
+  }
+
+  // local breaks: one per adjacent fragment pair, in contig order
+  if (static_cast<int>(m_local_breaks.size()) == nf - 1) {
+    for (int k = 0; k + 1 < nf; ++k) {
+      BreakPoint& bp = *m_local_breaks[k];
+      if (cls[k] == ANCHOR && cls[k + 1] != ANCHOR) {
+        int hi = k + 1;
+        while (hi + 1 < nf && cls[hi + 1] != ANCHOR) ++hi;
+        annotate_block(bp, k, k + 1, hi, false);
+      } else if (cls[k] != ANCHOR && cls[k + 1] == ANCHOR) {
+        int lo = k;
+        while (lo - 1 >= 0 && cls[lo - 1] != ANCHOR) --lo;
+        annotate_block(bp, k + 1, lo, k, true);
+      } else if (cls[k] == ANCHOR && cls[k + 1] == ANCHOR && one_site(bp) &&
+                 m_frag_v[k + 1].break1 - m_frag_v[k].break2 >= 30) {
+        // two anchors with element sequence inserted between them
+        const auto ins = clampsv(m_frag_v[k].break2, m_frag_v[k + 1].break1);
+        svaba::MEHit h;
+        if (element_hit(ins, h)) {
+          const int pa = std::max(MobileElementIndex::polyARunAtEnd(ins, true),
+                                  MobileElementIndex::polyARunAtEnd(ins, false));
+          bp.setMobileElement(3, ix.family(h.elem), ix.name(h.elem), h.c_start + 1, h.c_end,
+                              strand_of(h.rev, m_frag_v[k]), pa);
+        }
+      }
+    }
+  }
+
+  // global A..C break of a 3+-fragment contig across an element block
+  if (m_global_bp && m_global_bp->me_side == 0) {
+    int bs = -1, be = -1;  // same fragment choice as setMultiMapBreakPairs
+    for (int i = 0; i < nf; ++i)
+      if (m_frag_v[i].m_align->MapQuality() >= 50) { if (bs < 0) bs = i; be = i; }
+    if (bs == be || bs < 0) { bs = 0; be = nf - 1; }
+    if (cls[bs] == ANCHOR && cls[be] == ANCHOR && be - bs >= 2 && one_site(*m_global_bp)) {
+      const auto mid = clampsv(m_frag_v[bs].break2, m_frag_v[be].break1);
+      svaba::MEHit h;
+      if (element_hit(mid, h)) {
+        const int pa = std::max(MobileElementIndex::polyARunAtEnd(mid, true),
+                                MobileElementIndex::polyARunAtEnd(mid, false));
+        m_global_bp->setMobileElement(3, ix.family(h.elem), ix.name(h.elem), h.c_start + 1,
+                                      h.c_end, strand_of(h.rev, m_frag_v[bs]), pa);
+      }
+    }
+  }
 }

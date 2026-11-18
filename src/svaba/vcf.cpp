@@ -13,9 +13,11 @@
 //      described in BreakPoint.cpp at the parse loop.
 
 #include "vcf.h"
+#include "MobileElement.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cmath>       // std::lround (QUAL phred-rescaling)
 #include <cstdint>
 #include <cstdlib>
@@ -54,7 +56,7 @@ constexpr int BAD_REGION_PAD = 200;
 // toFileString (see BreakPoint.cpp ~line 1710) and with the ##FORMAT lines
 // we emit below.
 const std::string kSvFormat    = "GT:AD:DP:SR:DR:GQ:PL:LO:LO_n:KC";
-const std::string kIndelFormat = "GT:AD:DP:SR:CR:GQ:PL:LO:LO_n:KC";
+const std::string kIndelFormat = "GT:AD:DP:SR:CR:GQ:PL:LO:LO_n:KC:CN";
 
 // INFO fields that were declared `Type=Flag` in the header — flags are
 // printed without an `=value` tail.
@@ -142,6 +144,8 @@ std::ostream& operator<<(std::ostream& out, const VCFHeader& v) {
     out << "##INFO=<ID="   << kv.first << ',' << kv.second << ">\n";
   for (const auto& kv : v.filtermap)
     out << "##FILTER=<ID=" << kv.first << ',' << kv.second << ">\n";
+  for (const auto& kv : v.altmap)
+    out << "##ALT=<ID="    << kv.first << ',' << kv.second << ">\n";
   for (const auto& kv : v.formatmap)
     out << "##FORMAT=<ID=" << kv.first << ',' << kv.second << ">\n";
   for (const auto& kv : v.samplemap)
@@ -192,6 +196,10 @@ void VCFHeader::addSampleField(std::string field) {
   samplemap[field] = field;
 }
 
+void VCFHeader::addAltField(std::string id, std::string description) {
+  altmap[id] = "Description=\"" + description + "\"";
+}
+
 void VCFHeader::addContigField(std::string id, int len) {
   contigfieldmap[id] = std::to_string(len);
 }
@@ -210,7 +218,10 @@ std::string VCFEntry::getRefString() const {
     // does) put b1's base on every symbolic record — wrong whenever b2 is the
     // min breakend (POS=b2), making REF mismatch reference[POS]. Pick the base
     // belonging to the min breakend.
-    p = (bp->b1.gr.pos1 <= bp->b2.gr.pos1) ? bp->ref : bp->alt;
+    p = !sym_ref.empty() ? sym_ref
+                         : (bp->b1.gr.pos1 <= bp->b2.gr.pos1) ? bp->ref : bp->alt;
+  } else if (coords_set && bp->svtype != SVType::INDEL && !sym_ref.empty()) {
+    p = sym_ref;
   } else {
     p = (bp->svtype == SVType::INDEL || id_num == 1) ? bp->ref : bp->alt;
   }
@@ -246,9 +257,11 @@ std::string VCFEntry::getAltString(const SeqLib::BamHeader& header) const {
   // notation is 1-based per the VCF spec, matching POS in toFileString.
   std::stringstream ptag;
   if (id_num == 1) {
-    ptag << bp->b2.gr.ChrName(header) << ':' << (bp->b2.gr.pos1 + 1);
+    ptag << bp->b2.gr.ChrName(header) << ':'
+         << (coords_set ? mate_pos : bp->b2.gr.pos1 + 1);
   } else {
-    ptag << bp->b1.gr.ChrName(header) << ':' << (bp->b1.gr.pos1 + 1);
+    ptag << bp->b1.gr.ChrName(header) << ':'
+         << (coords_set ? mate_pos : bp->b1.gr.pos1 + 1);
   }
 
   std::stringstream alt;
@@ -292,8 +305,13 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
   // honored as a hard veto — something earlier in the pipeline
   // explicitly said "not somatic", so we don't mark it regardless
   // of what LO_s looks like.
+  // Require the bps verdict itself (somatic column = 1, i.e. SOMATIC_LOD):
+  // a hard veto (SomaticState::FAILED: low tumor/normal ratio, normal split
+  // + discordant support, or a germline PASS indel at the same site) prints
+  // as 0 in bps.txt.gz, so after a bps round trip it can't be told apart
+  // from NORMAL_LOD by state alone, and LO_s alone would re-flag it.
   if (bp->LO_s >= somatic_threshold &&
-      bp->somatic != SomaticState::FAILED)
+      bp->somatic == SomaticState::SOMATIC_LOD)
     info["SOMATIC"] = "";   // flag
 
   if (!bp->id.empty())
@@ -328,20 +346,31 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
   if (bp->svtype != SVType::INDEL) {
     info["EVDNC"]  = svtype_to_string(bp->svtype);
 
+    // Breakpoint uncertainty from microhomology (Manta convention: POS/END
+    // are the left-most placement, CIPOS/CIEND the slide range).
+    if (coords_set && (cipos_lo != 0 || cipos_hi != 0))
+      info["CIPOS"] = std::to_string(cipos_lo) + ',' + std::to_string(cipos_hi);
+    if (coords_set && symbolic_rep && (ciend_lo != 0 || ciend_hi != 0))
+      info["CIEND"] = std::to_string(ciend_lo) + ',' + std::to_string(ciend_hi);
+
     // SvABA2.0: SVTYPE is either BND (paired-breakend notation) or a
     // symbolic type (DEL/DUP/INV) when the writer has opted into
     // symbolic alleles and this record qualifies. symbolic_rep /
     // symbolic_kind are set by writeSvsSingleFile before toFileString
     // runs; when they're unset we fall back to legacy BND.
-    if (symbolic_rep) {
+    if (mei_rep) {
+      info["SVTYPE"]  = "INS";
+      info["SVCLAIM"] = "J";
+      for (const auto& [k, v] : mei_info) info[k] = v;
+    } else if (symbolic_rep) {
       info["SVTYPE"] = symbolic_kind;  // "DEL" / "DUP" / "INV"
       // For symbolic alleles we must set END (SV end position) and
       // SVLEN (positive for INS/DUP, negative for DEL; absolute length
       // for INV because the inverted segment length is what matters).
-      const int pos1_1idx = bp->b1.gr.pos1 + 1;
-      const int pos2_1idx = bp->b2.gr.pos1 + 1;
-      const int end_pos   = std::max(pos1_1idx, pos2_1idx);
-      const int length    = std::abs(pos2_1idx - pos1_1idx);
+      // Coordinates come from set_symbolic_coords() (padding-base POS,
+      // homology-corrected END), so |SVLEN| = END - POS is the event size.
+      const int end_pos   = sym_end;
+      const int length    = sym_end - sym_pos;
       info["END"] = std::to_string(end_pos);
       if      (symbolic_kind == "DEL") info["SVLEN"] = std::to_string(-length);
       else                              info["SVLEN"] = std::to_string(length);
@@ -363,7 +392,9 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
     info["REPSEQ"] = bp->repeat_seq;
 
   // NM / MATENM / MATEID: only for multi-alignment (BND-style) breakpoints.
-  if (bp->num_align != 1) {
+  if (mei_rep) {
+    info["NM"] = std::to_string(bp->meAnchor().nm);
+  } else if (bp->num_align != 1) {
     info["MATEID"] = std::to_string(id) + ':' +
                      std::to_string(id_num == 1 ? 2 : 1);
     if (id_num == 1) {
@@ -378,7 +409,8 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
   }
 
   // MAPQ of the breakend this entry represents.
-  info["MAPQ"] = std::to_string(id_num == 1 ? bp->b1.mapq : bp->b2.mapq);
+  info["MAPQ"] = std::to_string(mei_rep ? bp->meAnchor().mapq
+                                        : (id_num == 1 ? bp->b1.mapq : bp->b2.mapq));
 
   if (bp->num_align != 1) {
     // --- SV-only fields ---
@@ -387,8 +419,8 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
       else if (bp->b2.sub) info["SUBN"] = std::to_string(bp->b2.sub);
     }
 
-    if (!bp->homology.empty())  info["HOMSEQ"]    = bp->homology;
-    if (!bp->insertion.empty()) info["INSERTION"] = bp->insertion;
+    if (!mei_rep && !bp->homology.empty())  info["HOMSEQ"]    = bp->homology;
+    if (!mei_rep && !bp->insertion.empty()) info["INSERTION"] = bp->insertion;
 
     info["NUMPARTS"] = std::to_string(bp->num_align);
 
@@ -472,14 +504,13 @@ std::string VCFEntry::toFileString(const SeqLib::BamHeader& header,
   int pos;
   std::string chr_name;
   if (symbolic_rep) {
-    const int p1 = bp->b1.gr.pos1 + 1;
-    const int p2 = bp->b2.gr.pos1 + 1;
-    pos      = std::min(p1, p2);
+    pos      = sym_pos;   // symbolic records always have coords_set
     // Both breakends live on the same chrom when symbolic; use b1's.
-    chr_name = bp->b1.gr.ChrName(header);
+    // (An MEI record's site may be b2: the element side has no locus.)
+    chr_name = mei_rep ? header.IDtoName(mei_chr) : bp->b1.gr.ChrName(header);
   } else {
     const BreakEnd* be = (id_num == 1) ? &bp->b1 : &bp->b2;
-    pos      = be->gr.pos1 + 1;
+    pos      = coords_set ? sym_pos : be->gr.pos1 + 1;
     chr_name = be->gr.ChrName(header);
   }
 
@@ -490,7 +521,7 @@ std::string VCFEntry::toFileString(const SeqLib::BamHeader& header,
       << getRefString()          << sep
       << getAltString(header)    << sep
       << qual_str                << sep
-      << bp->confidence          << sep
+      << (below_sv_maxlod ? "LOWSVLOD" : bp->confidence) << sep
       << info                    << sep
       << (bp->svtype == SVType::INDEL ? kIndelFormat : kSvFormat);
 
@@ -581,6 +612,7 @@ void populate_sv_header(VCFHeader& h) {
   h.addFilterField("DUPREADS",       "Contig built from what appear to be duplicate reads (split reads all same contig cov))");
   h.addFilterField("NODISC",         "Rearrangement was not detected independently by assembly");
   h.addFilterField("LOWSUPPORT",     "Fewer than 2 split reads or < 4 total alt reads for ASDISC");
+  h.addFilterField("LOWSVLOD",       "SV maxlod below the --sv-maxlod cutoff of svaba tovcf/postprocess (written only with --include-nonpass; the bps row itself stays PASS)");
   h.addFilterField("COMPETEDISC",    "Discordant cluster found with nearly same breakpoints, but different strands for DSCRD event");
   h.addFilterField("LOWSPAN",        "Discordant read cluster (no split read support), and less than 10kb span and < 12 reads");
   h.addFilterField("LOWMAPQ",        "Assembly contig has non 60/60 mapq and no discordant support");
@@ -604,6 +636,13 @@ void populate_sv_header(VCFHeader& h) {
   h.addInfoField("NM",        "1", "Integer", "Number of mismatches of this alignment fragment to reference");
   h.addInfoField("MATENM",    "1", "Integer", "Number of mismatches of partner alignment fragment to reference");
   h.addInfoField("SVTYPE",    "1", "String",  "Type of structural variant");
+  h.addInfoField("MEINFO",    "4", "String",  "Mobile element info of the form NAME,START,END,POLARITY: consensus element, the inserted part of it (1-based; START from the 5' junction contig), and its strand relative to the reference");
+  h.addInfoField("TRANSDUCTION", "1", "String", "Source locus of a 3' transduction carried by a mobile-element insertion: unique DNA from downstream of a source element (chr:pos, or chr:start-end when both ends of the transduced segment were assembled)");
+  h.addInfoField("TSDLEN",    "1", "Integer", "Target-site duplication length of a mobile-element insertion (both junctions assembled)");
+  h.addAltField("INS:ME:ALU",   "Insertion of an Alu element");
+  h.addAltField("INS:ME:LINE1", "Insertion of a LINE-1 element");
+  h.addAltField("INS:ME:SVA",   "Insertion of an SVA element");
+  h.addAltField("INS:ME",       "Insertion of a mobile element");
   h.addInfoField("HOMSEQ",    "1", "String",  "Sequence of base pair identical micro-homology at event breakpoints. Plus strand sequence displayed.");
   h.addInfoField("IMPRECISE", "0", "Flag",    "Imprecise structural variation");
   h.addInfoField("SECONDARY", "0", "Flag",    "SV calls comes from a secondary alignment");
@@ -627,6 +666,8 @@ void populate_sv_header(VCFHeader& h) {
   h.addInfoField("EVENT",     "1", "String",  "ID of the SV event this breakend belongs to. Paired BND records share the same EVENT; a symbolic SV is its own event. Populated from BreakPoint::id (col 52 of bps.txt) when available.");
   h.addInfoField("END",       "1", "Integer", "End position for symbolic alleles (<DEL>/<DUP>/<INV>). Not set for BND.");
   h.addInfoField("SVLEN",     "1", "Integer", "Length of the SV in bp. Negative for deletions. Only set on symbolic alleles.");
+  h.addInfoField("CIPOS",     "2", "Integer", "Confidence interval around POS: microhomology lets the breakend slide this many bases (POS is the left-most placement)");
+  h.addInfoField("CIEND",     "2", "Integer", "Confidence interval around END for symbolic alleles (moves with POS for DEL/DUP, opposite for INV)");
   h.addInfoField("SVCLAIM",   "1", "String",  "Evidence type supporting the SV call, per VCFv4.5: J=junction-level (split/assembly), D=depth, DJ=both.");
   h.addInfoField("MAXLOD",    "1", "Float",   "Maximum per-sample log-odds (variant vs error) across all samples (see BreakPoint::max_lod)");
   h.addInfoField("SOMLOD",    "1", "Float",   "Somatic log-odds (LLR of somatic vs non-somatic; see SvabaModels::SomaticLOD)");
@@ -636,7 +677,7 @@ void populate_sv_header(VCFHeader& h) {
   h.addFormatField("AD",   "1", "Integer", "Allele depth: Number of reads supporting the variant");
   h.addFormatField("DP",   "1", "Integer", "Depth of coverage: Number of reads covering site.");
   h.addFormatField("GQ",   "1", "String",  "Genotype quality (currently not supported. Always 0)");
-  h.addFormatField("PL",   ".", "Float",   "Normalized likelihood of the current genotype");
+  h.addFormatField("PL",   "G", "Integer", "Phred-scaled genotype likelihoods (0/0,0/1,1/1), normalized so the most likely genotype is 0");
   h.addFormatField("SR",   "1", "Integer", "Number of spanning reads for this variant");
   h.addFormatField("DR",   "1", "Integer", "Number of discordant-supported reads for this variant");
   h.addFormatField("LO",   "1", "Float",   "Log-odds that this variant is real vs artifact");
@@ -683,12 +724,13 @@ void populate_indel_header(VCFHeader& h) {
   h.addFormatField("AD",   "1", "Integer", "Allele depth: Number of reads supporting the variant");
   h.addFormatField("DP",   "1", "Integer", "Depth of coverage: Number of reads covering site.");
   h.addFormatField("GQ",   "1", "String",  "Genotype quality (currently not supported. Always 0)");
-  h.addFormatField("PL",   ".", "Float",   "Normalized likelihood of the current genotype");
+  h.addFormatField("PL",   "G", "Integer", "Phred-scaled genotype likelihoods (0/0,0/1,1/1), normalized so the most likely genotype is 0");
   h.addFormatField("SR",   "1", "Integer", "Number of spanning reads for this variant");
   h.addFormatField("CR",   "1", "Integer", "Number of cigar-supported reads for this variant");
   h.addFormatField("LO",   "1", "Float",   "Log-odds that this variant is real vs artifact");
   h.addFormatField("LO_n", "1", "Float",   "Log-odds that this variant is AF=0 vs AF>=0.5");
   h.addFormatField("KC",   "1", "Integer", "Kmer-spanning reads: unique reads carrying the breakend junction kmer (>=19/20bp, either strand) that were excluded from assembly/r2c (adapter read-through, blacklist); folded into the normal alt count for somatic scoring");
+  h.addFormatField("CN",   "1", "Integer", "Reads with an indel CIGAR within 4bp of this indel (not this exact one); in the normal they veto a somatic call");
 }
 
 } // namespace
@@ -1106,10 +1148,105 @@ std::string classify_symbolic_kind(const BreakPoint& bp) {
   return "";
 }
 
+// ---------------------------------------------------------------------------
+// SV record coordinates (Manta convention). svaba's breakends (bps pos1/pos2)
+// are where each contig fragment's alignment ends, and each fragment extends
+// through every base it matches, so a junction with microhomology of length
+// h is reported at the right-most placement for a `+` breakend and the
+// left-most for a `-` breakend. The true junction can sit at any of h+1
+// placements; verified against simulated truth (test/, F11/F15/F16):
+//   `+` breakend p  ->  [p - h, p]        `-` breakend p  ->  [p, p + h]
+// and the two ends move together: in the same direction when their strands
+// differ (DEL, DUP, translocation), opposite directions when they match (INV).
+//
+// We emit the placement whose first coordinate is left-most, with CIPOS /
+// CIEND giving the range the coordinate can slide over (so 0,h for the
+// left-most end; -h,0 for a coupled end that moves left as it moves right).
+// ---------------------------------------------------------------------------
+namespace {
+
+int homology_len(const BreakPoint& bp) {
+  return bp.imprecise == 1 ? 0 : static_cast<int>(bp.homology.length());
+}
+
+// 1-based reference base at `pos1` (1-based). Empty on failure.
+std::string ref_base(const SeqLib::RefGenome* ref, const std::string& chr, int pos1) {
+  if (!ref || pos1 < 1) return {};
+  try {
+    std::string b = ref->QueryRegion(chr, pos1 - 1, pos1 - 1);
+    for (auto& c : b) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return b;
+  } catch (const std::exception&) {
+    return {};
+  }
+}
+
+}  // namespace
+
+// Symbolic record (<DEL>/<DUP>/<INV>) on one chromosome. lo/hi are the two
+// breakends (1-based), s_lo/s_hi their strands. POS is the padding base
+// before the affected segment: the lo breakend itself when it is `+`
+// (last retained base), one base left of it when `-` (first affected base);
+// END is the last affected base: hi when `+`, hi - 1 when `-`.
+static bool set_symbolic_coords(VCFEntry& e, const SeqLib::BamHeader& header,
+                                const SeqLib::RefGenome* ref) {
+  const BreakPoint& bp = *e.bp;
+  const bool b1lo = bp.b1.gr.pos1 <= bp.b2.gr.pos1;
+  const BreakEnd& L = b1lo ? bp.b1 : bp.b2;
+  const BreakEnd& H = b1lo ? bp.b2 : bp.b1;
+  const int  h  = homology_len(bp);
+  const char sl = L.gr.strand, sh = H.gr.strand;
+  // left-most placement of lo, and the coupled position of hi
+  const int lo = L.gr.pos1 + 1 - (sl == '+' ? h : 0);
+  int hi;
+  if (sl != sh) { hi = H.gr.pos1 + 1 - (sh == '+' ? h : 0); e.ciend_lo = 0;  e.ciend_hi = h; }
+  else          { hi = H.gr.pos1 + 1 + (sh == '-' ? h : 0); e.ciend_lo = -h; e.ciend_hi = 0; }
+  e.cipos_lo = 0; e.cipos_hi = h;
+  e.sym_pos = (sl == '+') ? lo : lo - 1;
+  e.sym_end = (sh == '+') ? hi : hi - 1;
+  if (e.sym_end <= e.sym_pos || e.sym_pos < 1) return false;
+  e.sym_ref = ref_base(ref, L.gr.ChrName(header), e.sym_pos);
+  if (e.sym_ref.empty()) return false;
+  e.coords_set = true;
+  return true;
+}
+
+// BND pair: b1 at its left-most placement (CIPOS 0,h); b2 coupled to it.
+static void set_bnd_coords(VCFEntry& e1, VCFEntry& e2, const SeqLib::BamHeader& header,
+                           const SeqLib::RefGenome* ref) {
+  const BreakPoint& bp = *e1.bp;
+  const int  h  = homology_len(bp);
+  const char s1 = bp.b1.gr.strand, s2 = bp.b2.gr.strand;
+  const int p1 = bp.b1.gr.pos1 + 1 - (s1 == '+' ? h : 0);
+  int p2, c2lo, c2hi;
+  if (s1 != s2) { p2 = bp.b2.gr.pos1 + 1 - (s2 == '+' ? h : 0); c2lo = 0;  c2hi = h; }
+  else          { p2 = bp.b2.gr.pos1 + 1 + (s2 == '-' ? h : 0); c2lo = -h; c2hi = 0; }
+  const std::string r1 = ref_base(ref, bp.b1.gr.ChrName(header), p1);
+  const std::string r2 = ref_base(ref, bp.b2.gr.ChrName(header), p2);
+  if (r1.empty() || r2.empty()) return;  // leave raw coordinates
+  e1.sym_pos = p1; e1.mate_pos = p2; e1.sym_ref = r1; e1.cipos_lo = 0;    e1.cipos_hi = h;
+  e2.sym_pos = p2; e2.mate_pos = p1; e2.sym_ref = r2; e2.cipos_lo = c2lo; e2.cipos_hi = c2hi;
+  e1.coords_set = e2.coords_set = true;
+}
+
 // Sort key used by the single-file writers: for a BND entry use its
 // represented breakend; for a symbolic entry use the lower of the two
 // endpoints (matching VCF convention for the POS of a symbolic SV).
 bool entry_lt_for_output(const VCFEntry& a, const VCFEntry& b) {
+  // Symbolic records sort by their emitted POS (sym_pos, 1-based), which for
+  // <DUP> is one base left of the lower breakend; compare on (chr, 0-based
+  // pos) so symbolic and BND rows interleave in true coordinate order.
+  if (a.symbolic_rep || b.symbolic_rep || a.coords_set || b.coords_set) {
+    auto key = [](const VCFEntry& e) {
+      const BreakEnd* be = (e.id_num == 1) ? &e.bp->b1 : &e.bp->b2;
+      if (e.mei_rep)      return std::make_pair(e.mei_chr, e.sym_pos - 1);
+      if (e.symbolic_rep) return std::make_pair(e.bp->b1.gr.chr, e.sym_pos - 1);
+      if (e.coords_set)   return std::make_pair(be->gr.chr, e.sym_pos - 1);
+      return std::make_pair(be->gr.chr, be->gr.pos1);
+    };
+    const auto ka = key(a), kb = key(b);
+    if (ka != kb) return ka < kb;
+  }
   const BreakEnd* ba = a.symbolic_rep
       ? (a.bp->b1.gr.pos1 < a.bp->b2.gr.pos1 ? &a.bp->b1 : &a.bp->b2)
       : (a.id_num == 1 ? &a.bp->b1 : &a.bp->b2);
@@ -1117,6 +1254,179 @@ bool entry_lt_for_output(const VCFEntry& a, const VCFEntry& b) {
       ? (b.bp->b1.gr.pos1 < b.bp->b2.gr.pos1 ? &b.bp->b1 : &b.bp->b2)
       : (b.id_num == 1 ? &b.bp->b1 : &b.bp->b2);
   return ba->gr < bb->gr;
+}
+
+// SvABA v8: one <INS:ME:...> record for the rows of a mobile-element insertion
+// event. The best row (PASS first, then highest maxlod) supplies FILTER, QUAL,
+// LODs and genotypes -- its read support is already pooled over the event's
+// junctions. Coordinates follow the inserted haplotype
+//   ref[.. P+] + INSERT + ref[P- ..]
+// where P+ is the anchor of the junction whose retained sequence is on the
+// left ('+') and P- the first base after the insert ('-'); the target-site
+// duplication is ref[P- .. P+]. POS = P+ (the base the insert follows), or
+// P- - 1 when only the right junction was assembled.
+static int me_consensus_length(const std::string& name) {
+  static const std::unordered_map<std::string, int> len = [] {
+    std::unordered_map<std::string, int> m;
+    svaba::MobileElementIndex ix;
+    ix.loadBuiltin();
+    for (size_t i = 0; i < ix.size(); ++i)
+      m[ix.name(static_cast<int>(i))] = ix.length(static_cast<int>(i));
+    return m;
+  }();
+  auto it = len.find(name);
+  return it == len.end() ? -1 : it->second;
+}
+
+// Partnered 3' transduction with only the source's far end assembled (`src`,
+// 1-based): the transduced segment starts at the source element's 3' end,
+// which lies upstream of `src` in the reference. Scan +-15 kb of reference for
+// the nearest L1 3' end (a hit ending within 30 bp of the consensus end) whose
+// sense direction points at `src`; return the transduced length, or 0.
+static int partnered_td_length(const SeqLib::RefGenome* ref, const std::string& chr, int src) {
+  static const svaba::MobileElementIndex ix = [] {
+    svaba::MobileElementIndex m; m.loadBuiltin(); return m; }();
+  constexpr int kWin = 15000, kStep = 150, kQ = 300;
+  const int lo = std::max(1, src - kWin);
+  std::string seq;
+  try { seq = ref->QueryRegion(chr, lo - 1, src + kWin - 1); } catch (const std::exception&) { return 0; }
+  for (auto& c : seq) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  int best = 0;
+  for (int off = 0; off + kQ <= static_cast<int>(seq.size()); off += kStep) {
+    const auto h = ix.query(std::string_view(seq).substr(off, kQ));
+    if (!h.ok() || ix.family(h.elem) != "L1") continue;
+    const int clen = ix.length(h.elem);
+    if (h.c_end < clen - 30) continue;                 // not the element's 3' end
+    // reference coordinate of the element's 3' end; sense '+' ends on the right
+    const int end3 = h.rev ? lo + off + h.q_start : lo + off + h.q_end - 1;
+    const int len = h.rev ? end3 - src : src - end3;   // src must lie downstream
+    if (len > 0 && (best == 0 || len < best)) best = len;
+  }
+  return best;
+}
+
+static bool build_mei_record(const std::string& ev, const std::vector<const VCFEntryPair*>& grp,
+                             const SeqLib::BamHeader& header, const SeqLib::RefGenome* ref,
+                             VCFEntry& e) {
+  if (grp.empty() || !ref) return false;
+  auto parse = [](const std::string& mi) {
+    std::vector<std::string> f;
+    std::stringstream ss(mi); std::string t;
+    while (std::getline(ss, t, '/')) f.push_back(t);
+    return f;
+  };
+  auto better = [](const BreakPoint& a, const BreakPoint& b) {
+    const bool pa = a.confidence == "PASS", pb = b.confidence == "PASS";
+    if (pa != pb) return pa;
+    if (a.max_lod != b.max_lod) return a.max_lod > b.max_lod;
+    return a.cname < b.cname;
+  };
+  // representative row (FILTER / QUAL / LODs / genotypes): best of all rows;
+  // the element is named by the best element row (transduction rows don't
+  // carry one)
+  const VCFEntryPair* rep = grp.front();
+  const VCFEntryPair* rep_me = nullptr;
+  for (const auto* p : grp) {
+    if (better(*p->bp, *rep->bp)) rep = p;
+    const auto f = parse(p->bp->me_info);
+    if (f.size() >= 6 && f[0] != "TD" && (!rep_me || better(*p->bp, *rep_me->bp))) rep_me = p;
+  }
+  std::string fam = "TD", name;
+  char strand = '.';
+  if (rep_me) {
+    const auto f = parse(rep_me->bp->me_info);
+    fam = f[0]; name = f[1]; strand = f[3].empty() ? '.' : f[3][0];
+  }
+
+  int chr = -1, p_plus = -1, p_minus = -1, cstart = 1 << 30, cend = -1, polya = 0, td_len = 0;
+  std::string td_src;
+  bool full = false;
+  for (const auto* p : grp) {
+    const BreakPoint& b = *p->bp;
+    // me_info = FAMILY/NAME/CSTART-CEND/STRAND/POLYA/SIDE
+    const auto f = parse(b.me_info);
+    if (f.size() < 6) continue;
+    const auto dash = f[2].find('-');
+    if (dash == std::string::npos) continue;
+    const int pa_row = std::atoi(f[4].c_str());
+    if (f[0] == "TD") {
+      const int len = std::atoi(f[2].substr(dash + 1).c_str());
+      if (td_src.empty() || len > td_len) { td_src = f[1]; td_len = std::max(td_len, len); }
+    } else {
+      if (f[1] != name) continue;   // a different element at the same site
+      cstart = std::min(cstart, std::atoi(f[2].substr(0, dash).c_str()));
+      cend   = std::max(cend,   std::atoi(f[2].substr(dash + 1).c_str()));
+      // polarity from the poly-A (3') junction when there is one: an L1's 5'
+      // end can be inverted (twin priming), its 3' end never is
+      if (pa_row > polya && pa_row >= 8 && !f[3].empty()) strand = f[3][0];
+    }
+    polya = std::max(polya, pa_row);
+    if (b.me_side == 3) {   // both anchors: the '+' one is left of the insert
+      full = true; chr = b.b1.gr.chr;
+      for (const BreakEnd* x : {&b.b1, &b.b2}) {
+        if (x->gr.strand == '+') p_plus = std::max(p_plus, x->gr.pos1 + 1);
+        else p_minus = p_minus < 0 ? x->gr.pos1 + 1 : std::min(p_minus, x->gr.pos1 + 1);
+      }
+      continue;
+    }
+    const BreakEnd& an = b.meAnchor();
+    chr = an.gr.chr;
+    if (an.gr.strand == '+') p_plus = std::max(p_plus, an.gr.pos1 + 1);
+    else p_minus = p_minus < 0 ? an.gr.pos1 + 1 : std::min(p_minus, an.gr.pos1 + 1);
+  }
+  if (chr < 0 || (rep_me && cend < 0)) return false;
+
+  e = rep->e1;
+  e.mei_rep = true;
+  e.symbolic_rep = true;
+  e.mei_chr = chr;
+  e.symbolic_kind = fam == "L1" ? "INS:ME:LINE1" : fam == "ALU" ? "INS:ME:ALU"
+                  : fam == "SVA" ? "INS:ME:SVA" : "INS:ME";
+  e.sym_pos = p_plus > 0 ? p_plus : p_minus - 1;
+  e.sym_end = e.sym_pos;
+  e.cipos_lo = e.cipos_hi = e.ciend_lo = e.ciend_hi = 0;
+  e.sym_ref = ref_base(ref, header.IDtoName(chr), e.sym_pos);
+  if (e.sym_ref.empty()) return false;
+  e.coords_set = true;
+
+  // inserted length: element from the 5'-most consensus base seen to its 3'
+  // end, plus any transduced segment, plus the poly-A tail (a lower bound
+  // when the 5' junction or a transduction's far end is missing)
+  const bool both = full || (p_plus > 0 && p_minus > 0);
+  int elem_len = 0;
+  if (rep_me) {
+    const int clen = me_consensus_length(name);
+    elem_len = clen > 0 ? clen - cstart + 1 : cend - cstart + 1;
+    // an Alu seen from its 3' junction only: nearly all Alu insertions are
+    // full length, so assume that rather than report a lower bound
+    if (!both && fam == "ALU" && clen > 0) elem_len = clen;
+  }
+  // partnered transduction with one source end: measure from the source L1
+  if (rep_me && !td_src.empty() && td_len == 0 && td_src.find('-') == std::string::npos) {
+    const auto us = td_src.find_last_of('_');
+    if (us != std::string::npos)
+      td_len = partnered_td_length(ref, td_src.substr(0, us), std::atoi(td_src.c_str() + us + 1));
+  }
+  e.mei_info = {{"POLYA", std::to_string(polya)}, {"EVENT", ev}};
+  if (elem_len + td_len > 0)
+    e.mei_info.push_back({"SVLEN", std::to_string(elem_len + td_len + polya)});
+  if (rep_me) {
+    const int clen = me_consensus_length(name);
+    e.mei_info.push_back({"MEINFO", name + "," + std::to_string(cstart) + "," +
+                                    std::to_string(clen > 0 ? clen : cend) + "," +
+                                    std::string(1, strand)});
+  }
+  if (!td_src.empty()) {
+    // "chr_pos" or "chr_lo-hi" -> chr:pos / chr:lo-hi
+    std::string t = td_src;
+    const auto us = t.find_last_of('_');
+    if (us != std::string::npos) t[us] = ':';
+    e.mei_info.push_back({"TRANSDUCTION", t});
+  }
+  if (p_plus > 0 && p_minus > 0 && p_plus - p_minus + 1 >= 0 && p_plus - p_minus + 1 <= 60)
+    e.mei_info.push_back({"TSDLEN", std::to_string(p_plus - p_minus + 1)});
+  if (!both || (!rep_me && td_len == 0)) e.mei_info.push_back({"IMPRECISE", ""});
+  return true;
 }
 
 // Open path for writing (gzipped or plain). Returns empty unique_ptr on
@@ -1156,19 +1466,43 @@ void VCFFile::writeSvsSingleFile(const std::string&       path,
   //   - emit one e1 (symbolic) or two (BND) entries into rows
   VCFEntryVec rows;
   rows.reserve(entry_pairs.size() * 2);
+
+  // SvABA v8: mobile-element insertions -- every row of one me_event becomes a
+  // single <INS:ME:...> record (see build_mei_record); those rows are then
+  // not written as BND/symbolic pairs.
+  std::map<std::string, std::vector<const VCFEntryPair*>> mei_groups;
+  if (sv_format == SvFormat::SYMBOLIC_WHEN_OBVIOUS)
+    for (const auto& kv : entry_pairs) {
+      if (dups.count(kv.first)) continue;
+      if (kv.second->bp->me_side && !kv.second->bp->me_event.empty())
+        mei_groups[kv.second->bp->me_event].push_back(kv.second.get());
+    }
+  std::unordered_set<const VCFEntryPair*> mei_done;
+  for (const auto& [ev, grp] : mei_groups) {
+    VCFEntry e;
+    if (build_mei_record(ev, grp, header, ref_genome, e)) {
+      rows.push_back(e);
+      mei_done.insert(grp.begin(), grp.end());
+    }
+  }
+
   for (const auto& kv : entry_pairs) {
     if (dups.count(kv.first)) continue;
+    if (mei_done.count(kv.second.get())) continue;
 
     VCFEntryPair pair_copy = *kv.second;  // shallow copy to stamp symbolic_rep
     if (sv_format == SvFormat::SYMBOLIC_WHEN_OBVIOUS) {
       const std::string kind = classify_symbolic_kind(*pair_copy.bp);
-      if (!kind.empty()) {
+      if (!kind.empty() && ref_genome &&
+          set_symbolic_coords(pair_copy.e1, header, ref_genome)) {
         pair_copy.e1.symbolic_rep  = true;
         pair_copy.e1.symbolic_kind = kind;
         rows.push_back(pair_copy.e1);
         continue;
       }
     }
+    if (ref_genome)
+      set_bnd_coords(pair_copy.e1, pair_copy.e2, header, ref_genome);
     rows.push_back(pair_copy.e1);
     rows.push_back(pair_copy.e2);
   }
@@ -1178,8 +1512,13 @@ void VCFFile::writeSvsSingleFile(const std::string&       path,
   for (auto& r : rows) {
     // PASS/FILTER gate: use the confidence string as source of truth
     // (bp->pass is a stale bool; see parser note in BreakPoint.cpp).
-    if (r.bp->confidence != "PASS" && !include_nonpass)
+    // A PASS SV under the --sv-maxlod floor is treated as non-PASS here,
+    // matching what postprocess leaves out of the .pass bps files.
+    const bool is_pass = (r.bp->confidence == "PASS");
+    const bool low_lod = is_pass && r.bp->max_lod < sv_maxlod;
+    if ((!is_pass || low_lod) && !include_nonpass)
       continue;
+    r.below_sv_maxlod = low_lod;
     // Stamp the per-entry somlod threshold so fillInfoFields applies
     // the right cutoff to the SOMATIC flag.
     r.somatic_threshold = somatic_threshold;
