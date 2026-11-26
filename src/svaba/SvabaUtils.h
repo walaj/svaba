@@ -98,9 +98,11 @@ namespace svabaUtils {
 
   std::vector<std::string> tokenize_delimited(const std::string& str, char delim);
 
-  void checkHeaderCompatibility(const SeqLib::BamHeader& bamHeader,
-			      const SeqLib::BamHeader& refHeader,
-				SvabaLogger& logger);
+  // Exits unless every BAM matches refHeader (names, lengths, order); extra
+  // trailing contigs are allowed only when the index shows no reads on them.
+  void checkHeaderCompatibility(const std::map<std::string, std::string>& bams,
+                                const SeqLib::BamHeader& refHeader,
+                                SvabaLogger& logger);
 
   std::vector<std::pair<int, int>> find_repeats(std::string_view seq, size_t single_repeat_count, size_t dinuc_repeat_count);
 

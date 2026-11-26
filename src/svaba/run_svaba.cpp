@@ -210,16 +210,19 @@ void runsvaba(int argc, char** argv) {
 #endif
             << std::endl;
 
-  // check that the two headers are equivalant
-  // open the main bam to get header info
+  // every input BAM must match the reference header (see checkHeaderCompatibility)
+  if (opts.overrideRefCheck)
+    logger.log(true, true, "WARNING: --override-ref-check set; skipping BAM vs reference header check");
+  else
+    svabaUtils::checkHeaderCompatibility(opts.bams, bwa_header, logger);
+
+  // open the main bam for its @PG lines
   SeqLib::BamReader first_tumor_bam_reader;  
   if (!first_tumor_bam_reader.Open(opts.main_bam)) {
     cerr << "ERROR: Cannot open main bam file: " << opts.main_bam << endl;
     exit(EXIT_FAILURE);
   }
   SeqLib::BamHeader first_header = first_tumor_bam_reader.Header();
-  
-  svabaUtils::checkHeaderCompatibility(first_header, bwa_header, logger);
 
   // Check input BAM @PG tags for BWA. When --always-realign-corrected is
   // NOT set, svaba reuses the input BAM's native CIGAR/NM for unchanged
@@ -437,6 +440,16 @@ void runsvaba(int argc, char** argv) {
       logger.log(true, true, "...wrote insert-size params to ", opts.bamParamsFile);
     }
   }
+
+  // library-artifact QC table (one row per BAM read group)
+  if (!opts.analysisId.empty())
+    writeBamQC(sc, opts.analysisId + ".bamqc.tsv");
+  for (const auto& [pref, lp] : sc.bamStats)
+    if (lp.high_chimeric)
+      logger.log(true, true, "...QC: ", pref, " (", lp.bamPath(), ") chimeric-read fraction ",
+                 lp.chimeric_frac, (opts.artifactAdjust
+                   ? " -> used as the SV error-rate floor for this BAM"
+                   : " (flagged; --no-artifact-adjust, scoring unchanged)"));
 
   if (opts.learnOnly) {
     if (!opts.bamParamsFile.empty())

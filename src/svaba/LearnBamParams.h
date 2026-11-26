@@ -14,6 +14,7 @@ class SvabaSharedConfig;
 namespace SeqLib {
   class BamRecord;
   class BamReader;
+  class BamHeader;
 }
 
 /** Store information pertaining to a given read group *
@@ -37,6 +38,14 @@ class BamReadGroup {
   /// adapter or library spacer) from the accumulated clip5 histogram. Sets
   /// tag_trim_5p / tag_frac / tag_seq. Cheap; uses only the clip5_* counters.
   void detectTag();
+
+  /// Library-artifact QC tally (chimeric / clipped reads). Called on up to
+  /// QC_READS_PER_RG reads per read group, spread over the sampling windows.
+  /// Only primary, mapped, non-duplicate, MAPQ >= 30 reads are counted.
+  void addQC(const SeqLib::BamRecord &r, const SeqLib::BamHeader& hdr);
+
+  /// Chimeric-read fraction: primary reads carrying an SA tag / reads tallied.
+  double chimericFrac() const { return qc_reads ? double(qc_sa) / double(qc_reads) : 0.0; }
 
   friend std::ostream& operator<<(std::ostream& os, const BamReadGroup& bg);
 
@@ -66,6 +75,17 @@ class BamReadGroup {
   int    tag_trim_5p = 0;    // detected tag length, bp (0 = none); the trim cutoff
   double tag_frac    = 0.0;  // fraction of reads carrying the modal 5' clip
   std::string tag_seq;       // dominant clipped sequence if fixed; "" if variable (UMI)
+
+  // --- library-artifact QC (set by addQC) ---
+  size_t qc_reads = 0;        // reads tallied (denominator)
+  size_t qc_window = 0;       // reads tallied in the current sampling window
+  size_t qc_clip20 = 0;       // reads with a soft clip >= 20 bp
+  size_t qc_sa = 0;           // reads with a supplementary alignment (SA tag)
+  size_t qc_sa_inter = 0;     // ... partner on another chromosome (partner MAPQ >= 20)
+  size_t qc_sa_lowmapq = 0;   // ... partner MAPQ < 20 (repeat)
+  size_t qc_sa_near = 0;      // ... partner within 1 kb, same chromosome
+  size_t qc_sa_near_opp = 0;  // ... of those, opposite strand (foldback)
+  size_t qc_sa_mh = 0;        // ... the two pieces overlap 1-9 bp on the read (microhomology)
 
 };
 
@@ -109,6 +129,16 @@ public:
   double isize_max = 0;
   int tag_trim_5p = 0;  // max detected 5' tag length across this BAM's RGs (0 = none)
 
+  // --- library-artifact QC, per BAM (read-weighted over its RGs) ---
+  // chimeric_frac: fraction of primary reads that are chimeric (carry an SA tag).
+  // high_chimeric: chimeric_frac >= HIGH_CHIMERIC_FRAC. For such a BAM the
+  // chimeric fraction is used as the per-read error-rate floor when scoring
+  // SV (non-indel) breakpoints (BreakPoint::scoreBreakpoint).
+  size_t qc_reads = 0;
+  double chimeric_frac = 0.0;
+  bool   high_chimeric = false;
+  void summarizeQC();   // fill the three fields above from bam_read_groups
+
   /// Write per-RG isize distributions to a TSV for R plotting.
   /// Called after learnParams() and before computeStats() clears the vectors.
   /// Output: ${prefix}.learn.tsv.gz with columns: bam, rg, isize
@@ -139,4 +169,6 @@ private:
 //   by PATH (so the prefix scheme can differ), letting svaba skip the genome-wide
 //   insert-size sweep. Returns true only if EVERY BAM in the current run is covered.
 void writeBamParams(const SvabaSharedConfig& sc, const std::string& file);
+/// Write ${ID}.bamqc.tsv: one row per BAM read group with the artifact QC metrics.
+void writeBamQC(const SvabaSharedConfig& sc, const std::string& file);
 bool loadBamParams(SvabaSharedConfig& sc, const std::string& file);

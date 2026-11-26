@@ -82,6 +82,7 @@ size_t LearnBamParams::consumeReads(
     const std::vector<std::string>& groups)
 {
   size_t consumed = 0;
+  const SeqLib::BamHeader hdr = reader_->Header();
 
   while (auto r = reader_->Next()) {
     if (consumed >= max_reads)
@@ -98,9 +99,23 @@ size_t LearnBamParams::consumeReads(
     if (satisfied_rgs.count(rg))
       continue;
 
-    // check if this read pushes the RG over the limit
+    // refer to existing BamReadGroup or make new
+    auto& bstats = bam_read_groups[rg];
+
+    // library-artifact QC tally: more reads than the insert-size sample, and
+    // capped per window so it is spread over the genome
+    if (bstats.qc_reads < QC_READS_PER_RG && bstats.qc_window < QC_READS_PER_WINDOW)
+      bstats.addQC(*r, hdr);
+
+    // insert-size sample
     size_t& cnt = rg_count[rg];
-    if (cnt >= static_cast<size_t>(sc.opts.perRgLearnLimit)) {
+    if (cnt < static_cast<size_t>(sc.opts.perRgLearnLimit)) {
+      bstats.addRead(*r);
+      ++cnt;
+    }
+
+    const bool isize_done = cnt >= static_cast<size_t>(sc.opts.perRgLearnLimit);
+    if (isize_done && bstats.qc_reads >= QC_READS_PER_RG) {
       satisfied_rgs.insert(rg);
       // check if all header-declared RGs are satisfied
       if (satisfied_rgs.size() >= groups.size())
@@ -108,10 +123,21 @@ size_t LearnBamParams::consumeReads(
       continue;
     }
 
-    // refer to existing BamReadGroup or make new
-    auto& bstats = bam_read_groups[rg];
-    bstats.addRead(*r);
-    ++cnt;
+    // nothing more to take from this window once every header RG has been seen
+    // and each is satisfied or at its per-window QC cap (checked every 4096 reads)
+    if ((consumed & 4095) == 0 && bam_read_groups.size() >= groups.size()) {
+      bool window_done = true;
+      for (const auto& [name, g] : bam_read_groups) {
+        if (satisfied_rgs.count(name)) continue;
+        auto rc = rg_count.find(name);
+        if (rc == rg_count.end() || rc->second < static_cast<size_t>(sc.opts.perRgLearnLimit) ||
+            (g.qc_window < QC_READS_PER_WINDOW && g.qc_reads < QC_READS_PER_RG)) {
+          window_done = false; break;
+        }
+      }
+      if (window_done)
+        break;
+    }
   }
 
   return consumed;
@@ -176,6 +202,8 @@ void LearnBamParams::learnParams() {
     if (!reader_->SetRegion(region))
       continue; // skip if region query fails (no index?)
 
+    for (auto& br : bam_read_groups)
+      br.second.qc_window = 0;   // per-window QC cap restarts
     size_t consumed = consumeReads(READS_PER_WINDOW, rg_count, satisfied_rgs, groups);
     total_reads += consumed;
 
@@ -243,6 +271,7 @@ void LearnBamParams::learnParams() {
     isize_max = std::max(isize_max, br.second.isize_median);
     tag_trim_5p = std::max(tag_trim_5p, br.second.tag_trim_5p);  // per-bam max tag
   }
+  summarizeQC();
 
   // Log per-RG insert size stats and the derived discordant cutoff.
   //
@@ -307,6 +336,138 @@ void LearnBamParams::learnParams() {
       bp.tag_trim_5p, " bp from read 5' ends before assembly; for best results"
       " trim it upstream (fastp --trim_front1/2, cutadapt -u/-U, or UMI extraction).");
   }
+
+  // Library-artifact QC. Clean WGS libraries have 0.2-0.5% chimeric reads
+  // (reads with a supplementary alignment). Damaged / fragmented input DNA
+  // (e.g. FFPE) gives several percent: unrelated fragments joined at 1-9 bp of
+  // homology, partners spread over the whole genome, nearby partners mostly on
+  // the opposite strand (foldback). Every base is then covered by chimeric
+  // reads, and a handful of them is no longer evidence for a rearrangement.
+  auto pct = [](double a, double b) {
+    return b > 0 ? std::round(1000.0 * a / b) / 10.0 : 0.0; };
+  for (const auto& [rg, bp] : bam_read_groups) {
+    if (bp.qc_reads == 0) continue;
+    sc.logger.log(true, true,
+      "......  QC RG='", rg, "' reads=", bp.qc_reads,
+      " chimeric=", pct(bp.qc_sa, bp.qc_reads), "%",
+      " clipped>=20bp=", pct(bp.qc_clip20, bp.qc_reads), "%",
+      " | of chimeric: other-chrom=", pct(bp.qc_sa_inter, bp.qc_sa), "%",
+      " repeat-partner=", pct(bp.qc_sa_lowmapq, bp.qc_sa), "%",
+      " microhomology(1-9bp)=", pct(bp.qc_sa_mh, bp.qc_sa), "%",
+      " | foldback share of <1kb partners=", pct(bp.qc_sa_near_opp, bp.qc_sa_near), "%");
+  }
+  if (high_chimeric)
+    sc.logger.log(true, true,
+      "......  WARNING: ", bam_, " has ", pct(chimeric_frac, 1.0),
+      "% chimeric reads (flag threshold ", HIGH_CHIMERIC_FRAC * 100, "%) -- looks like"
+      " damaged or fragmented input DNA (e.g. FFPE). ",
+      (sc.opts.artifactAdjust
+         ? "SV evidence from this BAM is scored against this chimeric rate, so"
+           " low-allele-fraction SVs in it will not be called."
+         : "--no-artifact-adjust is set, so scoring is unchanged; expect many"
+           " false low-allele-fraction SV calls from this BAM."));
+}
+
+void LearnBamParams::summarizeQC() {
+  size_t n = 0, sa = 0;
+  for (const auto& [rg, bp] : bam_read_groups) { n += bp.qc_reads; sa += bp.qc_sa; }
+  qc_reads = n;
+  // need a reasonable sample before flagging
+  chimeric_frac = n >= 2000 ? double(sa) / double(n) : 0.0;
+  high_chimeric = chimeric_frac >= HIGH_CHIMERIC_FRAC;
+}
+
+namespace {
+  // query interval [a, z) on the ORIGINAL read (5'->3') covered by an alignment
+  void querySpan(const std::string& cig, bool rev, int& a, int& z) {
+    int total = 0, lead = 0, num = 0, lastn = 0; bool first = true; char last = 0;
+    for (char c : cig) {
+      if (c >= '0' && c <= '9') { num = num * 10 + (c - '0'); continue; }
+      if (c == 'M' || c == 'I' || c == 'S' || c == '=' || c == 'X' || c == 'H') total += num;
+      if (first && (c == 'S' || c == 'H')) lead = num;
+      first = false; last = c; lastn = num; num = 0;
+    }
+    const int trail = (last == 'S' || last == 'H') ? lastn : 0;
+    if (rev) { a = trail; z = total - lead; } else { a = lead; z = total - trail; }
+  }
+}
+
+void BamReadGroup::addQC(const SeqLib::BamRecord &r, const SeqLib::BamHeader& hdr)
+{
+  if (!r.MappedFlag() || r.SecondaryFlag() || r.SupplementaryFlag() ||
+      r.DuplicateFlag() || r.QCFailFlag() || r.MapQuality() < 30)
+    return;
+  ++qc_reads;
+  ++qc_window;
+
+  const std::string cig = r.CigarString();
+  {
+    int num = 0, mx = 0;
+    for (char c : cig) {
+      if (c >= '0' && c <= '9') { num = num * 10 + (c - '0'); continue; }
+      if (c == 'S') mx = std::max(mx, num);
+      num = 0;
+    }
+    if (mx >= 20) ++qc_clip20;
+  }
+
+  std::string sa;
+  if (!r.GetZTag("SA", sa) || sa.empty())
+    return;
+  ++qc_sa;
+
+  // first SA entry: rname,pos,strand,CIGAR,mapQ,NM;
+  const std::string e = sa.substr(0, sa.find(';'));
+  std::vector<std::string> f;
+  { std::istringstream ss(e); std::string t; while (std::getline(ss, t, ',')) f.push_back(t); }
+  if (f.size() < 5) return;
+  int ppos = 0, pmapq = 0;
+  try { ppos = std::stoi(f[1]); pmapq = std::stoi(f[4]); } catch (const std::exception&) { return; }
+  const bool prev = f[2] == "-";
+
+  int a1, z1, a2, z2;
+  querySpan(cig, r.ReverseFlag(), a1, z1);
+  querySpan(f[3], prev, a2, z2);
+  const int gap = std::max(a1, a2) - std::min(z1, z2);   // < 0: the pieces overlap
+  if (gap < 0 && gap > -10) ++qc_sa_mh;
+
+  if (pmapq < 20) { ++qc_sa_lowmapq; return; }
+  if (f[0] != hdr.IDtoName(r.ChrID())) { ++qc_sa_inter; return; }
+  if (std::abs(ppos - 1 - r.Position()) < 1000) {
+    ++qc_sa_near;
+    if (prev != r.ReverseFlag()) ++qc_sa_near_opp;
+  }
+}
+
+void writeBamQC(const SvabaSharedConfig& sc, const std::string& file) {
+  std::ofstream out(file);
+  if (!out.good()) {
+    sc.logger.log(true, true, "WARNING: cannot open bam QC file for write: ", file);
+    return;
+  }
+  out << "sample\tbam\trg\tqc_reads\tchimeric_frac\tclip20_frac\tsa_other_chrom_frac\t"
+         "sa_repeat_partner_frac\tsa_microhomology_frac\tsa_near_foldback_frac\t"
+         "isize_median\treadlen\tbam_chimeric_frac\thigh_chimeric\tsv_error_floor\n";
+  auto fr = [](size_t a, size_t b) { return b ? double(a) / double(b) : 0.0; };
+  std::vector<std::string> keys;
+  for (const auto& kv : sc.bamStats) keys.push_back(kv.first);
+  std::sort(keys.begin(), keys.end());
+  for (const auto& prefix : keys) {
+    const LearnBamParams& lp = sc.bamStats.at(prefix);
+    std::vector<std::string> rgs;
+    for (const auto& kv : lp.bam_read_groups) rgs.push_back(kv.first);
+    std::sort(rgs.begin(), rgs.end());
+    for (const auto& rg : rgs) {
+      const BamReadGroup& g = lp.bam_read_groups.at(rg);
+      out << prefix << '\t' << lp.bamPath() << '\t' << rg << '\t' << g.qc_reads << '\t'
+          << g.chimericFrac() << '\t' << fr(g.qc_clip20, g.qc_reads) << '\t'
+          << fr(g.qc_sa_inter, g.qc_sa) << '\t' << fr(g.qc_sa_lowmapq, g.qc_sa) << '\t'
+          << fr(g.qc_sa_mh, g.qc_sa) << '\t' << fr(g.qc_sa_near_opp, g.qc_sa_near) << '\t'
+          << g.isize_median << '\t' << g.readlen_max << '\t'
+          << lp.chimeric_frac << '\t' << (lp.high_chimeric ? 1 : 0) << '\t'
+          << ((lp.high_chimeric && sc.opts.artifactAdjust) ? lp.chimeric_frac : 0.0) << '\n';
+    }
+  }
 }
 
 void LearnBamParams::dumpLearnData(const std::string& prefix) const {
@@ -343,7 +504,8 @@ void writeBamParams(const SvabaSharedConfig& sc, const std::string& file) {
     return;
   }
   out << "bam\trg\tisize_median\tsd_isize\trg_readlen_max\trg_mapq_max\t"
-         "bam_readlen_max\tbam_mapq_max\tbam_isize_max\treads\tn_isize_pairs\ttag_trim_5p\n";
+         "bam_readlen_max\tbam_mapq_max\tbam_isize_max\treads\tn_isize_pairs\ttag_trim_5p\t"
+         "qc_reads\tqc_clip20\tqc_sa\tqc_sa_inter\tqc_sa_lowmapq\tqc_sa_near\tqc_sa_near_opp\tqc_sa_mh\n";
   for (const auto& [prefix, lp] : sc.bamStats) {
     (void)prefix;
     for (const auto& [rg, brg] : lp.bam_read_groups) {
@@ -351,7 +513,10 @@ void writeBamParams(const SvabaSharedConfig& sc, const std::string& file) {
           << brg.isize_median << '\t' << brg.sd_isize << '\t'
           << brg.readlen_max << '\t' << brg.mapq_max << '\t'
           << lp.readlen_max << '\t' << lp.mapq_max << '\t' << lp.isize_max << '\t'
-          << brg.reads << '\t' << brg.n_isize_pairs << '\t' << brg.tag_trim_5p << '\n';
+          << brg.reads << '\t' << brg.n_isize_pairs << '\t' << brg.tag_trim_5p << '\t'
+          << brg.qc_reads << '\t' << brg.qc_clip20 << '\t' << brg.qc_sa << '\t'
+          << brg.qc_sa_inter << '\t' << brg.qc_sa_lowmapq << '\t' << brg.qc_sa_near << '\t'
+          << brg.qc_sa_near_opp << '\t' << brg.qc_sa_mh << '\n';
     }
   }
 }
@@ -378,6 +543,10 @@ bool loadBamParams(SvabaSharedConfig& sc, const std::string& file) {
     std::getline(ss, brl, '\t'); std::getline(ss, bmq, '\t'); std::getline(ss, bis, '\t');
     std::getline(ss, rds, '\t'); std::getline(ss, np, '\t');
     std::getline(ss, tag, '\t');  // tag_trim_5p (optional; absent in older caches)
+    // artifact-QC counters (optional; absent in caches written before 2.6.0,
+    // in which case the BAM is treated as unflagged)
+    std::string qc[8];
+    for (auto& q : qc) std::getline(ss, q, '\t');
     auto pit = path2prefix.find(bam);
     if (pit == path2prefix.end()) continue;   // a BAM not in this run
     const std::string& prefix = pit->second;
@@ -393,6 +562,12 @@ bool loadBamParams(SvabaSharedConfig& sc, const std::string& file) {
       if (!rds.empty()) brg.reads = std::stoull(rds);
       if (!np.empty())  brg.n_isize_pairs = std::stoull(np);
       if (!tag.empty()) brg.tag_trim_5p = std::stoi(tag);
+      if (!qc[7].empty()) {
+        brg.qc_reads = std::stoull(qc[0]);      brg.qc_clip20 = std::stoull(qc[1]);
+        brg.qc_sa = std::stoull(qc[2]);         brg.qc_sa_inter = std::stoull(qc[3]);
+        brg.qc_sa_lowmapq = std::stoull(qc[4]); brg.qc_sa_near = std::stoull(qc[5]);
+        brg.qc_sa_near_opp = std::stoull(qc[6]); brg.qc_sa_mh = std::stoull(qc[7]);
+      }
       it->second.readlen_max = std::stoi(brl);
       it->second.mapq_max    = std::stoi(bmq);
       it->second.isize_max   = std::stod(bis);
@@ -401,6 +576,8 @@ bool loadBamParams(SvabaSharedConfig& sc, const std::string& file) {
     populated.insert(prefix);
     ++rows;
   }
+  for (auto& kv : sc.bamStats)
+    kv.second.summarizeQC();
   // require every BAM in the current run to be covered, else learn fresh
   for (const auto& b : sc.opts.bams) {
     if (!populated.count(b.first)) {

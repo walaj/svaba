@@ -532,10 +532,29 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
   // decisively, so such reads fail the gate on their own without
   // special-casing — no "both_split" complication needed.
 
+  // Library-artifact QC (2.6.0): which samples get the strict crediting rule.
+  // The rule follows the READ's source BAM (j->Prefix()), not the contig: one
+  // contig is scored against every BAM, and each read is judged by the rules of
+  // the BAM it came from. Strict = BAM flagged high-chimeric, SV (not indel),
+  // and the sample is a tumor. A flagged NORMAL keeps the lenient rule when a
+  // tumor is present, because fewer normal ALT reads would turn germline
+  // events into somatic calls; with no tumor in the run, flagged normals are
+  // strict too.
+  std::unordered_set<std::string> strict_samples;
+  if (sc && sc->opts.artifactAdjust && num_align > 1) {
+    bool any_tumor = false;
+    for (const auto& [pref, lp] : sc->bamStats)
+      if (!pref.empty() && pref[0] == 't') { any_tumor = true; break; }
+    for (const auto& [pref, lp] : sc->bamStats)
+      if (lp.high_chimeric && !pref.empty() && (pref[0] == 't' || !any_tumor))
+        strict_samples.insert(pref);
+  }
+
   // loop all of the read to contig alignments for this contig
   for (const auto& j : bav) {
 
     r2c this_r2c = j->GetR2C(cname);
+    const bool strict = !strict_samples.empty() && strict_samples.count(j->Prefix());
     SVABA_READ_TRACE(j->Qname(), "SPLIT_COV enter contig=" << cname
                 << " r2c_start=" << this_r2c.start_on_contig
                 << " r2c_end=" << this_r2c.end_on_contig
@@ -546,6 +565,18 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
                 << " num_align=" << num_align);
 
     bool read_should_be_skipped = false;
+
+    // Strict rule: in a chimera-rich BAM a supplementary record is the minor
+    // piece of a chimeric read. Its native alignment is mostly clipped, so it
+    // beats the r2c-vs-native gate almost for free and lands wherever the
+    // contig shares a repeat with it. Count primary records only. (Ablation on
+    // osteo7, Nov 2026: this alone removed every residual false somatic SV;
+    // adding aligned-fraction / anchor / score-margin conditions removed no
+    // more and cost real reads.)
+    if (strict && j->SupplementaryFlag()) {
+      read_should_be_skipped = true;
+      SVABA_READ_TRACE(j->Qname(), "SPLIT_COV STRICT SKIP supplementary contig=" << cname);
+    }
 
     // SvABA2.0: principled "r2c better than native" gate.
     //
@@ -1854,7 +1885,17 @@ void BreakPoint::scoreBreakpoint() {
   // first calculate log-odds and genotype likelihoods for each individual bam
   std::vector<double> lods;
   for (auto& [pref,al] : allele) {
-    al.modelSelection(error_rate, sc->readlen);
+    // Library-artifact QC (2.6.0): in a BAM flagged for a high chimeric-read
+    // fraction, a split/discordant read is that likely to be a random chimera,
+    // so that fraction is the per-read error floor for SV evidence from it.
+    // Indels are not chimera-driven and keep the repeat-context rate.
+    double er = error_rate;
+    if (svtype != SVType::INDEL && sc->opts.artifactAdjust) {
+      auto bs = sc->bamStats.find(pref);
+      if (bs != sc->bamStats.end() && bs->second.high_chimeric)
+        er = std::max(er, bs->second.chimeric_frac);
+    }
+    al.modelSelection(er, sc->readlen);
     lods.push_back(al.LO);
   }
 
@@ -2930,14 +2971,23 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
     // ---- bps.txt.gz files (which stop at 41 + per-sample blocks).
     // ----
     // ---- Detection heuristic: per-sample blocks are colon-delimited
-    // ---- (GT:AD:DP:SR:...). Core columns 42..51 are plain scalars with
-    // ---- no colons. So we use: "if tok[41] contains no ':' AND there are
-    // ---- at least 10 more tokens, it's the new format". This is robust
+    // ---- (GT:AD:DP:SR:...) and start with a genotype. So we use: "if
+    // ---- tok[41] is not a sample block (is_sample_tok) AND there are at
+    // ---- least 10 more tokens, it's the new format". The optional columns
+    // ---- below use the same test ("colon-test" in older comments). Robust
     // ---- against unusual sample counts and doesn't need to know n_bams
     // ---- at parse time.
+    // A per-sample block always starts with a genotype and a colon
+    // ("0/1:", "1/1:", "./.:"). Core columns are told apart from it by that
+    // prefix, not by "contains no ':'": contig names can contain colons
+    // (GRCh38 HLA alts, e.g. disc_cluster FR_chr1_19473016___HLA-DQB1*02:02:01_3513).
+    auto is_sample_tok = [](const std::string& t) {
+      auto gt = [](char c) { return c == '.' || (c >= '0' && c <= '9'); };
+      return t.size() >= 4 && gt(t[0]) && (t[1] == '/' || t[1] == '|') && gt(t[2]) && t[3] == ':';
+    };
     const bool has_new_core_cols =
       (tok.size() >= static_cast<size_t>(i) + 10) &&
-      (tok[static_cast<size_t>(i)].find(':') == std::string::npos);
+      (!is_sample_tok(tok[static_cast<size_t>(i)]));
 
     if (has_new_core_cols) {
       b1.cpos                = to_int_safe(tok[i++], -1);  // 42
@@ -2969,7 +3019,7 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
       // (pre-v3, 51 core cols) skip this and leave bp->id empty; the VCF
       // emitter falls back to its legacy hash-based id in that case.
       if (static_cast<size_t>(i) < tok.size() &&
-          tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
+          !is_sample_tok(tok[static_cast<size_t>(i)])) {
         const std::string& maybe_bp_id = tok[static_cast<size_t>(i)];
         // bp_id always starts with "bp" or is "." (unset sentinel). Guard
         // against a malformed input that happens to have a non-colon
@@ -2985,7 +3035,7 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
           // correctly (we don't have `seq` post-parse, so we can't
           // recompute the window).
           if (static_cast<size_t>(i) < tok.size() &&
-              tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
+              !is_sample_tok(tok[static_cast<size_t>(i)])) {
             const std::string& maybe_kmer = tok[static_cast<size_t>(i)];
             const bool looks_like_kmer = (maybe_kmer == ".") ||
               std::all_of(maybe_kmer.begin(), maybe_kmer.end(),
@@ -3000,7 +3050,7 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
               // never contains ':', while per-sample blocks always do. Cached
               // so re-emission round-trips (the live `dc` is gone post-parse).
               if (static_cast<size_t>(i) < tok.size() &&
-                  tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
+                  !is_sample_tok(tok[static_cast<size_t>(i)])) {
                 const std::string& maybe_dc = tok[static_cast<size_t>(i)];
                 disc_cluster = (maybe_dc == ".") ? std::string() : maybe_dc;
                 ++i;
@@ -3010,12 +3060,12 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
                 // contain ':'). Cached so refilter/tovcf round-trip even
                 // without --annotation loaded.
                 if (static_cast<size_t>(i) < tok.size() &&
-                    tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
+                    !is_sample_tok(tok[static_cast<size_t>(i)])) {
                   const std::string& maybe_anno = tok[static_cast<size_t>(i)];
                   repeat_anno = (maybe_anno == ".") ? std::string() : maybe_anno;
                   ++i;
                   if (static_cast<size_t>(i) < tok.size() &&
-                      tok[static_cast<size_t>(i)].find(':') == std::string::npos) {
+                      !is_sample_tok(tok[static_cast<size_t>(i)])) {
                     poly_a_len = to_int_safe(tok[static_cast<size_t>(i)], 0);
                     ++i;
 
@@ -3024,8 +3074,8 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
                     // leave matchlen at -1 (= unknown; the scorer's matchlen
                     // gates then pass instead of firing).
                     if (static_cast<size_t>(i) + 1 < tok.size() &&
-                        tok[static_cast<size_t>(i)].find(':') == std::string::npos &&
-                        tok[static_cast<size_t>(i) + 1].find(':') == std::string::npos) {
+                        !is_sample_tok(tok[static_cast<size_t>(i)]) &&
+                        !is_sample_tok(tok[static_cast<size_t>(i) + 1])) {
                       b1.matchlen = to_int_safe(tok[static_cast<size_t>(i)], -1);
                       b2.matchlen = to_int_safe(tok[static_cast<size_t>(i) + 1], -1);
                       i += 2;
@@ -3034,8 +3084,8 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
                       // (both ':'-free). me_side is recovered from me_info's
                       // last field so refilter re-scores MEI rows the same way.
                       if (static_cast<size_t>(i) + 1 < tok.size() &&
-                          tok[static_cast<size_t>(i)].find(':') == std::string::npos &&
-                          tok[static_cast<size_t>(i) + 1].find(':') == std::string::npos) {
+                          !is_sample_tok(tok[static_cast<size_t>(i)]) &&
+                          !is_sample_tok(tok[static_cast<size_t>(i) + 1])) {
                         const std::string& mi = tok[static_cast<size_t>(i)];
                         const std::string& me = tok[static_cast<size_t>(i) + 1];
                         me_info  = (mi == ".") ? std::string() : mi;

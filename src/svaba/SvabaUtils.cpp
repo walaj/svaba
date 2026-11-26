@@ -366,54 +366,82 @@ double CalcMHWScore(std::vector<int>& scores)
     return tokens;
   }
   
-/// Check that the BAM header and BWA reference header line up.
-void checkHeaderCompatibility(const SeqLib::BamHeader& bamHeader,
-			      const SeqLib::BamHeader& refHeader,
-			      SvabaLogger& logger)  {
-  
-  bool triggerExplain = false;
+/// Check that every input BAM's header lines up with the BWA reference.
+///
+/// svaba interprets every read's tid/mtid against the reference header, so
+/// each BAM must declare the reference's contigs in the same order with the
+/// same lengths. Extra contigs appended after the last reference contig (e.g.
+/// oncoanalyser's "phix") are tolerated only when the BAM index shows no reads
+/// placed on them; any read there would point past the reference's contig list.
+void checkHeaderCompatibility(const std::map<std::string, std::string>& bams,
+                              const SeqLib::BamHeader& refHeader,
+                              SvabaLogger& logger) {
+  const int nref = refHeader.NumSequences();
+  bool fatal = false;
 
-  if (bamHeader.NumSequences() != refHeader.NumSequences()) {
-    triggerExplain = true;
-    logger.log(
-	       true, true,  //toerr, tolog
-	       "!!!!!!!!!!! WARNING !!!!!!!!!!!\n",
-	       "!!!!!! Number of sequences in BAM header mismatches reference\n",
-	       "!!!!!! BAM: ", bamHeader.NumSequences(),
-	       " -- Ref: ", refHeader.NumSequences()
-	       );
-  }
-
-  
-  if (bamHeader.NumSequences() != refHeader.NumSequences()) {
-    triggerExplain = true;
-    logger.log(true, true, //toerr, tolog
-	       "!!!!!!!!!!! WARNING !!!!!!!!!!!\n",
-	       "!!!!!! Number of sequences in BAM header mismatches reference\n"
-	       "!!!!!! BAM: ", bamHeader.NumSequences(),
-	       " -- Ref: ", refHeader.NumSequences());
-  }
-  
-  const int n = std::min(bamHeader.NumSequences(), refHeader.NumSequences());
-  for (int i = 0; i < n; ++i) {
-    auto bamName = bamHeader.IDtoName(i);
-    auto refName = refHeader.IDtoName(i);
-    if (bamName != refName) {
-      triggerExplain = true;
-      logger.log(true, true,
-		 "!!!!!! BAM sequence id ", i, ": \"", bamName, "\"",
-		 " -- Ref sequence id ", i, ": \"", refName, "\"");
+  for (const auto& [id, path] : bams) {
+    htsFile* fp = hts_open(path.c_str(), "r");
+    sam_hdr_t* h = fp ? sam_hdr_read(fp) : nullptr;
+    if (!h) {
+      logger.log(true, true, "!!!!!! ", id, ": cannot read header of ", path);
+      if (fp) hts_close(fp);
+      fatal = true;
+      continue;
     }
+    const int nbam = sam_hdr_nref(h);
+    std::vector<std::string> errs;
+
+    if (nbam < nref)
+      errs.push_back("declares " + std::to_string(nbam) + " contigs, reference has " +
+                     std::to_string(nref));
+    for (int i = 0; i < std::min(nbam, nref) && errs.size() < 5; ++i) {
+      const std::string bn = sam_hdr_tid2name(h, i);
+      const std::string rn = refHeader.IDtoName(i);
+      const long long bl = sam_hdr_tid2len(h, i), rl = refHeader.GetSequenceLength(i);
+      if (bn != rn || bl != rl)
+        errs.push_back("contig #" + std::to_string(i) + " is " + bn + ":" + std::to_string(bl) +
+                       ", reference has " + rn + ":" + std::to_string(rl));
+    }
+
+    if (errs.empty() && nbam > nref) {
+      hts_idx_t* idx = sam_index_load(fp, path.c_str());
+      if (!idx) {
+        errs.push_back("has " + std::to_string(nbam - nref) +
+                       " contig(s) beyond the reference and no index to show they are empty");
+      } else {
+        std::vector<std::string> extra;
+        for (int i = nref; i < nbam; ++i) {
+          uint64_t mapped = 0, unmapped = 0;
+          hts_idx_get_stat(idx, i, &mapped, &unmapped);
+          extra.push_back(sam_hdr_tid2name(h, i));
+          if (mapped + unmapped > 0)
+            errs.push_back("has " + std::to_string(mapped + unmapped) + " reads on contig " +
+                           extra.back() + ", which is not in the reference");
+        }
+        hts_idx_destroy(idx);
+        if (errs.empty()) {
+          std::string names;
+          for (const auto& e : extra) names += (names.empty() ? "" : ",") + e;
+          logger.log(true, true, "......", id, ": ignoring ", extra.size(),
+                     " extra header contig(s) with no reads (", names, ")");
+        }
+      }
+    }
+
+    for (const auto& e : errs)
+      logger.log(true, true, "!!!!!! ", id, " (", path, ") ", e);
+    fatal |= !errs.empty();
+    sam_hdr_destroy(h);
+    hts_close(fp);
   }
-  
-  if (triggerExplain) { 
+
+  if (fatal) {
     logger.log(true, true, std::string(100, '!'), "\n",
-	       "!!! SvABA is being run with different reference genome than the reads were mapped to.\n",
-	       "!!! This can cause a massive failure in variant detection!\n",
-	       "!!! If you are *sure* that the two references are functionally equivalent (e.g. chr1 vs 1)\n",
-	       "!!! and that the order of the chromosomes is equivalent between the two,\n",
-	       "!!! you can override this error with option \"--override-reference-check\"\n",
-	       std::string(100, '!'));
+               "!!! An input BAM's header does not match the reference (-G): the reads were\n",
+               "!!! mapped to a different reference, or contigs are in a different order.\n",
+               "!!! Run svaba with the same reference the BAMs were aligned to\n",
+               "!!! (--override-ref-check skips this check; results are then unreliable).\n",
+               std::string(100, '!'));
     std::exit(EXIT_FAILURE);
   }
 }

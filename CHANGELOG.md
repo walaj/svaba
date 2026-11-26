@@ -31,7 +31,42 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-11-25
+
 ### Added
+- **Library-artifact QC during insert-size learning, and chimera-aware SV
+  scoring.** Learning now tallies, per read group, up to 50,000 primary
+  MAPQ >= 30 reads (at most 5,000 per sampling window) and reports the
+  chimeric-read fraction (reads with an `SA` tag), the fraction clipped
+  >= 20 bp, and for the chimeric reads: partner on another chromosome, partner
+  in a repeat (MAPQ < 20), 1-9 bp microhomology at the junction, and the
+  opposite-strand (foldback) share of partners within 1 kb. Written to the
+  log, to the new `${ID}.bamqc.tsv` (one row per BAM read group) and to the
+  `--bam-params` cache (8 extra columns; older caches load as unflagged).
+  A BAM whose chimeric fraction is >= 2% (`HIGH_CHIMERIC_FRAC`; clean WGS is
+  0.05-0.5%) is flagged with a WARNING, and its chimeric fraction becomes the
+  per-read error floor in that sample's SV (non-INDEL) LOD
+  (`BreakPoint::scoreBreakpoint` -> `SampleInfo::modelSelection`), so `maxlod`
+  reflects how far the support exceeds the random-chimera background. Indel
+  scoring and `somlod` are unchanged; unflagged BAMs score exactly as before.
+  `--no-artifact-adjust` keeps the QC and warning but leaves scoring alone.
+- **Strict split-read crediting for reads from a flagged BAM**
+  (`BreakPoint::splitCoverage`). The rule follows each read's source BAM, so
+  one contig is scored as before against clean BAMs and strictly against
+  flagged ones. Strict = supplementary records never count (their native
+  alignment is mostly clipped, so they pass the r2c-vs-native gate for free).
+  Applies to flagged tumors, and to flagged normals only when the run has no
+  tumor (a flagged normal paired with a tumor stays lenient so germline
+  events are not turned somatic). Indels exempt. Off with
+  `--no-artifact-adjust`. osteo7 test regions (5.8 Mb): somatic PASS SVs
+  128 (off) -> 27 (error floor only) -> 1 (the known real T1/T2 event);
+  47 of 48 germline SVs kept; ALT counts in clean BAMs unchanged; ALT counts
+  on germline SVs in the two flagged tumors x0.78. Ablation: adding a 90%
+  aligned-fraction, 15 bp anchor, or 20-point score margin removed no further
+  false calls and cut flagged-tumor germline support to x0.45-0.5.
+  `svaba refilter` has no learned stats and does not apply the floor.
+  Motivation: two FFPE-like tumor BAMs (2.5% and 3.2% chimeric) produced
+  ~27,000 false somatic SVs in a 7-BAM run.
 - **`svaba postprocess --sv-maxlod X` (default 8).** SV (non-INDEL) PASS rows
   with `maxlod < X` are left out of `.bps.sorted.dedup.pass[.somatic].txt.gz`.
   The SV scoring paths have had no evidence floor since the read-count gates
@@ -125,6 +160,30 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   7.3 -> 6.7 GB; calls, VCFs and contigs byte-identical (`SeqLib/fermi-lite/bfc.c`).
 
 ### Fixed
+- **`svaba postprocess` corrupted bps rows past 4 GiB.** The in-memory bps
+  sort indexed its slab with 32-bit offsets, so on a bps.txt.gz that inflates
+  to more than 4 GiB (a 7-sample WGS: 8.7M rows, 4.9 GB) every later row was
+  read from the wrong place: rows spliced together, 13% of sorted rows had
+  the wrong column count, and the pass files lost or garbled calls.
+  Offsets are now 64-bit (`SvabaPostprocess.cpp`).
+- **bps parser misread rows with a colon in a core column.** The parser
+  told the optional core columns from the per-sample `GT:AD:...` blocks by
+  "contains no ':'", but GRCh38 HLA contig names contain colons (e.g.
+  disc_cluster `FR_chr1_19473016___HLA-DQB1*02:02:01_3513`). Those rows
+  were parsed as legacy rows, with sample blocks read from the wrong
+  columns (tovcf/refilter: "N extra trailing token(s) ignored"). A sample
+  block is now recognized by its genotype prefix (`0/1:`, `./.:`) instead
+  (`BreakPoint.cpp`).
+- **Only the first tumor BAM was checked against the reference.** `svaba run`
+  compared contig count and names of `-t` #1 with the bwa index and never
+  looked at the other BAMs, although every read's contig id is interpreted
+  against the reference. Now every `-t`/`-n` BAM must match the reference's
+  contig names *and* lengths in order. Extra contigs appended after the last
+  reference contig (e.g. oncoanalyser's `phix`) are allowed when the BAM
+  index shows no reads on them, and are logged; otherwise svaba exits naming
+  the BAM and contig. `--override-ref-check` was parsed but never read; it
+  now skips this check (with a warning), and the error text names it
+  correctly (it said `--override-reference-check`).
 - **`discordant.txt.gz` varied between identical runs.** The same discordant
   cluster (same id) is often formed by several 25 kb windows. Each worker
   thread collected its windows' clusters in a map keyed by id until a memory

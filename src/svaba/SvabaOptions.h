@@ -109,8 +109,8 @@
 // `--annotation` BED + per-breakend repeat_anno/poly_a (v6 bps schema),
 // DUPREADS via unique split-read starts, hasAdapter 3'-clip fix, and assorted
 // false-somatic / SV-coordinate correctness fixes. See CHANGELOG.md.
-inline constexpr char SVABA_VERSION[] = "2.5.0";
-inline constexpr char SVABA_DATE[]    = "08/2026";
+inline constexpr char SVABA_VERSION[] = "2.6.0";
+inline constexpr char SVABA_DATE[]    = "11/2026";
 
 // from AlignmentFragment.h
 inline constexpr std::size_t MAX_CONTIG_SIZE = 5'000'000;
@@ -120,6 +120,9 @@ inline constexpr int MIN_CLIP_FOR_LOCAL           = 40;
 inline constexpr int MAX_NM_FOR_LOCAL             = 10;
 
 // from BreakPoint
+inline constexpr double HIGH_CHIMERIC_FRAC          = 0.02; // chimeric-read fraction at which a BAM is flagged (clean WGS: 0.2-0.5%)
+inline constexpr size_t QC_READS_PER_RG             = 50'000; // reads tallied per read group for artifact QC
+inline constexpr size_t QC_READS_PER_WINDOW         = 5'000;  // ... at most this many per sampling window
 inline constexpr double MAX_ERROR                   = 0.08; // for very repetitive regions, what is the maximum expected error rate for an indel
 inline constexpr double MIN_ERROR                   = 0.0005; 
 inline constexpr int    T_SPLIT_BUFF                = 5;
@@ -361,6 +364,12 @@ class SvabaOptions {
   // ends before assembly). --tag-trim N forces N bp; --no-tag-trim sets 0
   // (disable). The effective value lands in SvabaSharedConfig::tag_trim_5p.
   int    tagTrimOverride    = -1;
+
+  // Library-artifact QC (2.6.0). Learning measures each BAM's chimeric-read
+  // fraction; a BAM at or above HIGH_CHIMERIC_FRAC gets that fraction as its
+  // per-read error floor for SV scoring. --no-artifact-adjust keeps the
+  // measurement, warning and bamqc.tsv but leaves scoring unchanged.
+  bool   artifactAdjust     = true;
 
   // SGA / assembly
   int    sgaMinOverlap      = 0;

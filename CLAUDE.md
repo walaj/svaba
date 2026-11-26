@@ -99,7 +99,7 @@ change — not pure comments/docs), before finishing:
    version.
 
 The git **commit** is stamped automatically by CMake (`SvabaGitVersion.h`) — do
-not hand-edit that. Current line: **2.5.0 (08/2026)** (uncommitted; see
+not hand-edit that. Current line: **2.6.0 (11/2026)** (uncommitted; see
 CHANGELOG for the 2.3.1→2.4.0 determinism + tag-trim work and the 2.5.0
 extract-pairs FASTA/counts work this cycle).
 
@@ -1616,6 +1616,26 @@ newer guest-agent image). The page detects the backend via an injected
 portable: an n1/n2 vCPU is ~2–4× slower than an Apple M-series P-core, so cloud
 CPU-h ≫ local CPU-h for the same work — not a bug.
 
+**Worker safety + gather rework (2026-11-26, tested only with local gsutil/gcloud
+stand-ins, not yet on real VMs).** `--max-hours H` (default 12) passes
+`--max-run-duration` + `--instance-termination-action=DELETE`, so GCP deletes a
+worker whatever its state. The worker startup script has an EXIT trap: on any
+failure it uploads `${ID}_part<i>.worker.log`, writes a failed marker and
+self-deletes (before, a failed svaba left the VM up and billing). Markers moved
+to `${BUCKET}/.status/${ID}/part<i>.{done,failed}` and are kept; `--resume`
+launches only shards without a done marker (and is a merge-only call when none
+are left). The poller treats "failed marker" or "VM gone with no marker" (spot
+preemption / time cap) as terminal and refuses to merge an incomplete set.
+Workers upload every `${ID}_part<i>.*` file (adds `discordant.txt.gz`,
+`bamqc.tsv`, learn tables, per-thread `--dump-reads` files). `--merge` now:
+strips the repeated header lines from the concatenated `bps.txt.gz` and
+`discordant.txt.gz` (postprocess only recognises a header on line 1 of each),
+`samtools cat`s the unsorted contigs BAMs, renumbers per-thread dump files to
+`${ID}.thread<i*1000+N>.*`, runs `svaba postprocess` (binary via `--svaba` /
+`$SVABA`) and `svaba tovcf` when the `-G` / first `-t` paths exist locally.
+Check: a run split into two fake shards merges to byte-identical bps subsets,
+discordant table and VCFs.
+
 Architecture rationale: svaba's bottleneck is BWA FM-index random
 lookups, which are latency-bound and NUMA-hostile. Multi-socket servers
 waste half their threads on cross-socket access. Small single-socket VMs
@@ -1954,6 +1974,52 @@ row was a translocation to a random copy, vetoed LOWMAPQ/BLACKLIST/COMPETEDISC
   Known misses: two one-junction L1s with 4 reads (maxlod ~7, under
   --sv-maxlod 8; the other junction never assembled), a WEAKCONTIG orphan TD.
 
+## Library-artifact QC + chimera-aware SV scoring (2.6.0, Nov 2026, uncommitted)
+
+Damaged / fragmented input DNA (FFPE-like) gives a library where several % of
+reads are random chimeras (unrelated fragments joined at 1-9 bp of homology,
+partners genome-wide, nearby partners mostly foldback). Every base is then
+covered by chimeric reads and svaba assembled + called ~27,000 false somatic
+SVs in the osteo 7-BAM run (two T0 tumor BAMs at 2.5% / 3.2%; clean BAMs
+0.04-0.12%).
+
+- **Detect** (`LearnBamParams.cpp`): `BamReadGroup::addQC` tallies up to
+  `QC_READS_PER_RG` (50k) primary MAPQ>=30 reads per RG, at most
+  `QC_READS_PER_WINDOW` (5k) per sampling window (`consumeReads`; the RG is
+  "satisfied" only when both the isize sample and the QC tally are full).
+  Counters `qc_*` on `BamReadGroup`; per-BAM `chimeric_frac` /
+  `high_chimeric` (>= `HIGH_CHIMERIC_FRAC` 0.02) via `LearnBamParams::summarizeQC`.
+- **Report**: per-RG `QC` log lines + WARNING, `${ID}.bamqc.tsv`
+  (`writeBamQC`, called from `run_svaba.cpp`), 8 extra `--bam-params` columns
+  (old caches load as unflagged).
+- **Act** (`BreakPoint::scoreBreakpoint`): for non-INDEL BPs, a flagged
+  sample's `modelSelection` error rate is `max(repeat-context rate,
+  chimeric_frac)`. Only per-sample LO / maxlod change; `somlod`, indels and
+  unflagged BAMs are untouched. `--no-artifact-adjust` (code 1412) turns the
+  scoring part off. `refilter` has no `bamStats`, so no floor there.
+- **Measured** on 5.8 Mb of osteo7 test regions: PASS SVs (maxlod>=8) 465 ->
+  159, somatic 128 -> 27; the lost non-somatic rows were all T0-tumor-only
+  (or +1 stray read); the known-real T1/T2 event is unchanged. Off == before.
+  `test/run_tests.sh` passes (88 PASS, 1 WARN).
+- **Residual (open)**: the 26 surviving false calls have 26-54 credited
+  Natera reads vs 1-23 raw clipped pairs at the junction; their junction
+  k-mers are Alu / poly-A, i.e. repeat reads from elsewhere are credited
+  (r2c beats native by a small margin). The floor does not address that.
+  Also open: 98% of the false intrachromosomal calls span <= 25 kb (assembly
+  window) although the raw chimeras' partners are genome-wide.
+
+**Second lever (2026-11-25): strict crediting per read by source BAM.**
+`splitCoverage` builds `strict_samples` (flagged tumors; flagged normals only
+if no tumor in the run) and, for SV contigs only, never credits a
+supplementary record from those samples. Ablation in
+`/mnt/wgs/svaba_history/_exp/somatic_excess/runs/abl_<mask>` (bits 1=primary
+only, 2=90% aligned, 4=15 bp anchor, 8=20-pt margin; compare with
+`strict_cmp.py`): every mask gives somatic 27 -> 1; primary-only alone keeps
+germline 47/48 and flagged-tumor germline ALT x0.78 (median t001 14 -> 11,
+t002 49 -> 40); all four together x0.45-0.5 (medians 1 and 6); the margin is
+the costly one. So only bit 1 shipped. Whole-genome effect not yet measured.
+
+
 ## Insert-size learning (robust SD) — false-somatic bug
 
 `BamReadGroup::computeStats()` (`LearnBamParams.cpp`) learns the per-read-group
@@ -2140,6 +2206,10 @@ definitions and `README.dev.md` for full recipes.
 - Per-sample LO: `src/svaba/BreakPoint.cpp:2002`
 - Somatic LOD entry: `src/svaba/BreakPoint.cpp:1341`
 - INDEL somatic gate: `src/svaba/BreakPoint.cpp:1434`
+- Input-BAM vs reference header check: `src/svaba/SvabaUtils.cpp::`
+  `checkHeaderCompatibility` (every `-t`/`-n` BAM: names + lengths in order;
+  extra trailing contigs OK only if the BAM index shows 0 reads on them, e.g.
+  oncoanalyser's `phix`). Called once in `run_svaba.cpp` after the bwa index loads.
 - Region-queue blacklist prune: `src/svaba/run_svaba.cpp` (right after
   `loader.countJobs(regionsToRun)`)
 - Per-read blacklist filter (now counts blacklist reads for depth):

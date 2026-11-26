@@ -556,7 +556,8 @@ void runMergePhase(const std::string& id, int threads, int verbose) {
 //      - .bps.sorted.dedup.pass.txt.gz (PASS only from the dedup set)
 //      - .bps.sorted.dedup.pass.somatic.txt.gz (PASS + somatic)
 //
-// Memory: slab ≈ uncompressed size of bps.txt.gz (typically 25-500 MB for WGS),
+// Memory: slab ≈ uncompressed size of bps.txt.gz (typically 25-500 MB for WGS;
+//         ~5 GB for a 7-sample WGS, hence 64-bit offsets),
 //         index ≈ 28 bytes × N_lines (typically 1-30 MB). Well within modern
 //         machine RAM for even the noisiest runs.
 //
@@ -622,7 +623,7 @@ struct BpsSortEntry {
   float    maxlod;      // for descending sort; float precision is fine
   float    somlod;      // somatic LOD; dedup's last tie-break (keep lowest)
   bool     pass = false; // confidence == "PASS"; dedup prefers PASS rows
-  uint32_t offset;      // byte offset into slab
+  uint64_t offset;      // byte offset into slab (64-bit: multi-sample WGS slabs exceed 4 GiB)
   uint32_t length;      // line length (excl newline)
   // For tie-breaking unknown chromosomes lexicographically, we store
   // short views. These point into the slab, so they're valid as long as
@@ -791,7 +792,7 @@ size_t sortDedupFilterBps(const std::string& id, int verbose, double sv_maxlod,
     ++n_lines;
 
     // Append line to slab.
-    uint32_t offset = static_cast<uint32_t>(slab.size());
+    uint64_t offset = slab.size();
     uint32_t length = static_cast<uint32_t>(line.size());
     slab.insert(slab.end(), line.begin(), line.end());
 

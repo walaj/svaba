@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>svaba scatter monitor</title>
+<style>
+:root{
+  --bg:#f6f7f9; --panel:#ffffff; --text:#1b2330; --muted:#667085; --border:#dde1e8;
+  --queued:#c9ced8; --running:#2f7fd8; --done:#2f9e63; --failed:#d64545; --lost:#e08a1e;
+  --track:#eceef2;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#12151b; --panel:#1b2029; --text:#e6e9ef; --muted:#98a2b3; --border:#2c3340;
+    --queued:#4a5262; --running:#58a6ff; --done:#3fb97a; --failed:#f06a6a; --lost:#f0a43c; --track:#262c38; }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:20px;margin:0 0 2px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:16px;overflow-wrap:anywhere}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+.card .n{font-size:24px;font-weight:650;font-variant-numeric:tabular-nums}
+.card .l{color:var(--muted);font-size:12px}
+.card.k-running .n{color:var(--running)} .card.k-done .n{color:var(--done)}
+.card.k-failed .n{color:var(--failed)} .card.k-lost .n{color:var(--lost)}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:14px}
+.panel h2{font-size:14px;margin:0 0 10px}
+.bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--track)}
+.bar div{height:100%}
+.legend{display:flex;flex-wrap:wrap;gap:14px;color:var(--muted);font-size:12px;margin-top:8px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.s-queued{background:var(--queued)} .s-running{background:var(--running)} .s-done{background:var(--done)}
+.s-failed{background:var(--failed)} .s-lost{background:var(--lost)}
+.chr{display:grid;grid-template-columns:44px 1fr;align-items:center;gap:8px;margin:3px 0}
+.chr .name{font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+.chr .track{position:relative;height:16px}
+.seg{position:absolute;top:0;height:100%;border-radius:3px;border:1px solid var(--panel);cursor:default;overflow:hidden}
+.seg .fill{position:absolute;left:0;top:0;bottom:0;background:var(--done);opacity:.55}
+.seg.s-running{animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.6}}
+@media (prefers-reduced-motion: reduce){.seg.s-running{animation:none}}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
+th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none;position:sticky;top:0;background:var(--panel)}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;color:#fff}
+.pill.s-queued{color:var(--text)}
+.prog{display:inline-block;width:90px;height:8px;border-radius:4px;background:var(--track);overflow:hidden;vertical-align:middle;margin-right:6px}
+.prog div{height:100%;background:var(--running)}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.filters button{font:inherit;font-size:12px;padding:3px 10px;border-radius:12px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer}
+.filters button.on{background:var(--text);color:var(--bg)}
+.warn{color:var(--lost);font-size:12px}
+.stale{color:var(--failed)}
+#tip{position:fixed;pointer-events:none;background:var(--text);color:var(--bg);padding:5px 8px;border-radius:5px;font-size:12px;display:none;z-index:5;max-width:320px}
+</style>
+</head>
+<body>
+<main>
+  <h1>svaba scatter monitor <span id="rid"></span></h1>
+  <div class="sub" id="sub">no data yet</div>
+  <div class="cards" id="cards"></div>
+  <div class="panel">
+    <h2>Shards</h2>
+    <div class="bar" id="bar"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="panel">
+    <h2>Genome map <span class="sub" style="margin:0">(one block per shard; hover for details)</span></h2>
+    <div id="genome"></div>
+  </div>
+  <div class="panel">
+    <h2>Shard table</h2>
+    <div class="filters" id="filters"></div>
+    <div class="tablewrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+let DATA = /*DATA*/null;
+const STATES=["running","queued","done","failed","lost"];
+const LABEL={running:"running",queued:"queued",done:"done",failed:"failed",lost:"lost (preempted / timed out)"};
+let filter="all", sortKey="i", sortDir=1;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmtMin=m=>m==null?"":(m>=90?(m/60).toFixed(1)+" h":Math.round(m)+" min");
+const hhmm=s=>s?new Date(s).toISOString().slice(11,16)+" UTC":"";
+const chrKey=c=>{const x=String(c).replace(/^chr/,"");return x==="X"?23:x==="Y"?24:(+x||99)};
+
+function render(){
+  const d=DATA; if(!d) return;
+  $("rid").textContent="· "+d.id;
+  const age=(Date.now()-new Date(d.updated))/1000;
+  $("sub").innerHTML=`${esc(d.bucket)} · updated ${hhmm(d.updated)}`+
+    (age>Math.max(180,4*d.interval)?` <span class="stale">(stale: ${Math.round(age/60)} min old; is the collector still running?)</span>`:"")+
+    (d.vms_ok?"":` <span class="warn">VM list unavailable; running/lost states may be out of date</span>`);
+  const c=d.counts, fin=c.done+c.failed+c.lost;
+  const cards=[
+    ["done",c.done+" / "+d.total,"shards done"],["running",c.running,"running now"],["queued",c.queued,"queued"],
+    ["failed",c.failed,"failed"],["lost",c.lost,"lost"],
+    ["",fmtMin(d.elapsed_min)||"–","elapsed"],
+    ["",fin===d.total?"finished":(d.eta_min!=null?"~"+fmtMin(d.eta_min):"–"),"estimated time left"],
+    ["",d.vm_hours.toFixed(1),"VM-hours so far"+(d.price_per_hour?` (~$${(d.vm_hours*d.price_per_hour).toFixed(2)})`:"")],
+  ];
+  $("cards").innerHTML=cards.map(([k,n,l])=>`<div class="card k-${k}"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`).join("");
+  $("bar").innerHTML=["done","running","failed","lost","queued"].map(k=>c[k]?`<div class="s-${k}" style="width:${100*c[k]/d.total}%" title="${k}: ${c[k]}"></div>`:"").join("");
+  $("legend").innerHTML=["done","running","queued","failed","lost"].map(k=>`<span><span class="dot s-${k}"></span>${LABEL[k]} ${c[k]}</span>`).join("");
+
+  // genome map
+  const byChr={}; let maxLen=0, other=[];
+  for(const s of d.shards){ if(!s.chr){other.push(s);continue;} (byChr[s.chr]=byChr[s.chr]||[]).push(s); maxLen=Math.max(maxLen,s.end); }
+  let h="";
+  for(const chr of Object.keys(byChr).sort((a,b)=>chrKey(a)-chrKey(b))){
+    h+=`<div class="chr"><div class="name">${esc(chr)}</div><div class="track">`+
+      byChr[chr].map(s=>{
+        const p=s.total_windows?Math.min(100,100*s.done_windows/s.total_windows):null;
+        return `<div class="seg s-${s.state}" data-i="${s.i}" style="left:${100*(s.start-1)/maxLen}%;width:${100*(s.end-s.start+1)/maxLen}%">`+
+          (s.state==="running"&&p!=null?`<div class="fill" style="width:${p}%"></div>`:"")+`</div>`;}).join("")+
+      `</div></div>`;
+  }
+  if(other.length) h+=`<div class="sub" style="margin-top:8px">${other.length} shard(s) are chromosome lists and are not drawn; see the table.</div>`;
+  $("genome").innerHTML=h||'<div class="sub">no coordinate shards</div>';
+
+  // table
+  $("filters").innerHTML=["all",...STATES].map(k=>`<button class="${filter===k?"on":""}" data-f="${k}">${k}${k==="all"?" "+d.total:" "+c[k]}</button>`).join("");
+  const cols=[["i","#"],["region","region"],["mb","Mb"],["state","state"],["progress","progress"],["t_start","started"],["minutes","time"],["machine","machine"],["msg","note"]];
+  $("tbl").tHead.innerHTML="<tr>"+cols.map(([k,l])=>`<th data-k="${k}">${l}${sortKey===k?(sortDir>0?" ▲":" ▼"):""}</th>`).join("")+"</tr>";
+  const val=(s,k)=>k==="mb"?(s.end?s.end-s.start:0):k==="progress"?(s.total_windows?s.done_windows/s.total_windows:(s.state==="done"?1:-1)):k==="state"?STATES.indexOf(s.state):(s[k]??"");
+  const rows=d.shards.filter(s=>filter==="all"||s.state===filter).sort((a,b)=>{const x=val(a,sortKey),y=val(b,sortKey);return (x<y?-1:x>y?1:0)*sortDir||a.i-b.i;});
+  $("tbl").tBodies[0].innerHTML=rows.map(s=>{
+    const p=s.total_windows?100*s.done_windows/s.total_windows:null;
+    const prog=s.state==="done"?"100%":p!=null?`<span class="prog"><div style="width:${p}%"></div></span>${p.toFixed(0)}% <span class="sub">(${s.done_windows.toLocaleString()} / ${s.total_windows.toLocaleString()} windows)</span>`:"";
+    const note=s.state==="failed"?(s.msg||"see "+d.id+"_part"+s.i+".worker.log in the bucket"):s.state==="lost"?"VM gone without a marker; rerun with --resume":s.state==="running"&&s.vm&&s.vm!=="RUNNING"?"VM "+s.vm:"";
+    return `<tr><td class="num">${s.i}</td><td>${esc(s.region)}</td><td class="num">${s.end?((s.end-s.start)/1e6).toFixed(1):""}</td>`+
+      `<td><span class="pill s-${s.state}">${s.state}</span></td><td>${prog}</td><td>${hhmm(s.t_start)}</td><td class="num">${fmtMin(s.minutes)}</td>`+
+      `<td>${esc(s.machine||"")}${s.spot?" (spot)":""}</td><td>${esc(note)}</td></tr>`;}).join("");
+}
+document.addEventListener("click",e=>{
+  const f=e.target.dataset.f, k=e.target.dataset.k;
+  if(f){filter=f;render();}
+  if(k){ if(sortKey===k) sortDir=-sortDir; else {sortKey=k;sortDir=1;} render(); }
+});
+const tip=$("tip");
+document.addEventListener("mousemove",e=>{
+  const el=e.target.closest&&e.target.closest(".seg");
+  if(!el||!DATA){tip.style.display="none";return;}
+  const s=DATA.shards[el.dataset.i-1];
+  tip.innerHTML=`<b>shard ${s.i}</b> ${esc(s.region)}<br>${s.state}`+(s.minutes!=null?" · "+fmtMin(s.minutes):"")+
+    (s.total_windows?`<br>${s.done_windows.toLocaleString()} / ${s.total_windows.toLocaleString()} windows`:"");
+  tip.style.display="block";
+  tip.style.left=Math.min(e.clientX+12,innerWidth-330)+"px"; tip.style.top=(e.clientY+14)+"px";
+});
+
+// Live refresh: when served next to status.json (local --serve), fetch it in place.
+// Otherwise (bucket copy) reload the whole page from its original URL.
+async function tick(){
+  try{
+    const r=await fetch("status.json?"+Date.now(),{cache:"no-store"});
+    if(!r.ok) throw 0;
+    DATA=await r.json(); render(); return;
+  }catch(e){
+    if(DATA&&DATA.reload_url){
+      const done=DATA.counts.queued+DATA.counts.running===0;
+      if(!done) location.replace(DATA.reload_url);
+    } else render();   // still update the "stale" notice
+  }
+}
+render();
+setInterval(tick, 1000*Math.max(15,(DATA&&DATA.interval)||30));
+</script>
+</body>
+</html>

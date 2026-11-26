@@ -27,24 +27,45 @@
 #   --regions-file FILE   custom partition file (one comma-sep line per partition)
 #   --chunk-mb M          fixed-size M-Mb shards across hg38 (1 shard/window;
 #                         recreates a "1Mb-per-shard" scatter). Overrides --partitions.
-#   --max-concurrent N    cap simultaneously-running VMs; process in waves of N
-#                         (default 0 = launch all at once). Use for big shard counts
-#                         to respect vCPU quota and avoid overloading the BAM disk.
+#   --max-concurrent N    cap simultaneously-running VMs (default 0 = launch all at
+#                         once). Rolling pool: the next shard starts as soon as a
+#                         running one finishes. Use for big shard counts to respect
+#                         vCPU quota and avoid overloading the BAM disk.
 #   --spot                use Spot/preemptible VMs (~70% cheaper; can be killed —
-#                         re-run to fill any shard left without a .done_part marker)
+#                         re-run with --resume to fill any shard that was preempted)
 #   --bam-params-gcs gs://...  each worker fetches this insert-size cache and runs
 #                         --bam-params (precompute once with: svaba run --learn-only
 #                         --bam-params p.tsv ... ; gsutil cp p.tsv gs://...)
-#   --merge               merge + postprocess after all workers finish
-#   --keep-vms            keep worker VMs running after their shard finishes
-#                         (default: each worker self-deletes the moment its
-#                         done-marker is written, to stop billing immediately)
+#   --max-hours H         hard lifetime cap per worker VM (default 12). GCP deletes
+#                         the VM after H hours no matter what (hung svaba, failed
+#                         upload, lost orchestrator), so nothing bills forever.
+#   --resume              skip shards that already have a done-marker in the bucket
+#                         (re-run after spot preemptions / failures / a killed
+#                         orchestrator). Without it, old markers for this --id are
+#                         cleared and every shard is launched.
+#   --merge               gather after all workers finish: download every shard's
+#                         outputs, concatenate, `svaba postprocess`, and `svaba
+#                         tovcf` when the -G reference and first -t BAM exist here.
+#                         With --resume and nothing left to run, this is a
+#                         merge-only invocation.
+#   --svaba PATH          svaba binary for the local merge step (default: $SVABA,
+#                         else `svaba` on PATH). Workers always use the image's.
+#   --keep-vms            keep worker VMs running after their shard finishes or
+#                         fails (default: each worker self-deletes the moment its
+#                         done- or failed-marker is written, to stop billing
+#                         immediately). --max-hours still applies.
 #   --dry-run             print commands without executing
 #   -h, --help            this message
 #
 # Everything after -- is passed verbatim to `svaba run` on each worker,
 # with -k and -a injected by the script. Do NOT include -k or -a in
 # your svaba args.
+#
+# Bucket layout: every file a shard writes goes to ${BUCKET}/${ID}_part<i>.*
+# (bps, contigs.bam, runtime.txt, discordant.txt.gz, bamqc.tsv, learn tables,
+# logs, and the per-thread --dump-reads files when enabled). Shard state lives in
+# ${BUCKET}/.status/${ID}/part<i>.done | part<i>.failed; a failed shard also
+# uploads ${ID}_part<i>.worker.log (the full VM startup log).
 #
 # Examples:
 #   # 5-way scatter, n2-highcpu-16, merge at the end
@@ -81,6 +102,9 @@ SPOT=0              # --spot: use preemptible/Spot VMs (~70% cheaper, can be kil
 MAX_CONCURRENT=0    # --max-concurrent N: cap simultaneously-running workers (0=all at once)
 CHUNK_MB=0          # --chunk-mb M: fixed-size M-Mb shards across hg38 (instead of chrom groups)
 BAM_PARAMS_GCS=""   # --bam-params-gcs gs://...: each worker fetches this and runs --bam-params
+MAX_HOURS=12        # --max-hours H: GCP deletes each worker after H hours, whatever its state
+RESUME=0            # --resume: skip shards whose done-marker already exists
+SVABA_BIN="${SVABA:-svaba}"   # --svaba PATH: binary for the local merge step
 
 # Required
 DATA_DISK=""
@@ -89,7 +113,7 @@ ID=""
 
 # ---------------------------------------------------------------- help ---
 print_usage() {
-  sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '/^# svaba_cloud.sh/,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # -------------------------------------------------------------- parse ---
@@ -111,6 +135,9 @@ while [[ $# -gt 0 ]]; do
     --max-concurrent) MAX_CONCURRENT="$2"; shift 2 ;;
     --chunk-mb)       CHUNK_MB="$2";       shift 2 ;;
     --bam-params-gcs) BAM_PARAMS_GCS="$2"; shift 2 ;;
+    --max-hours)      MAX_HOURS="$2";      shift 2 ;;
+    --resume)         RESUME=1;            shift ;;
+    --svaba)          SVABA_BIN="$2";      shift 2 ;;
     --merge)          DO_MERGE=1;          shift ;;
     --keep-vms)       KEEP_VMS=1;          shift ;;
     --dry-run)        DRY_RUN=1;           shift ;;
@@ -140,6 +167,9 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 fi
 
 BUCKET=${BUCKET%/}
+STATUS="${BUCKET}/.status/${ID}"     # part<i>.done / part<i>.failed markers
+[[ "$MAX_HOURS" =~ ^[0-9]+$ && "$MAX_HOURS" -ge 1 ]] || {
+  echo "svaba_cloud.sh: --max-hours must be a whole number of hours >= 1" >&2; exit 2; }
 
 # Sanitize ID for GCP resource names
 GCP_ID=$(echo "$ID" | tr '[:upper:]' '[:lower:]' | tr '_' '-' | sed 's/[^a-z0-9-]//g')
@@ -166,13 +196,15 @@ for arg in "${SVABA_ARGS[@]}"; do
   fi
 done
 
-# Extract -p value from svaba args for the merge step (default 8)
-THREADS=8
+# Extract -p (threads), -G (reference) and the first -t (tumor BAM) from the
+# svaba args for the merge step (postprocess threads; tovcf inputs).
+THREADS=8; REF_FA=""; FIRST_BAM=""
 for i in "${!SVABA_ARGS[@]}"; do
-  if [[ "${SVABA_ARGS[$i]}" == "-p" ]]; then
-    THREADS="${SVABA_ARGS[$((i+1))]}"
-    break
-  fi
+  case "${SVABA_ARGS[$i]}" in
+    -p) THREADS="${SVABA_ARGS[$((i+1))]}" ;;
+    -G|--reference-genome) REF_FA="${SVABA_ARGS[$((i+1))]}" ;;
+    -t|--tumor-bam) [[ -z "$FIRST_BAM" ]] && FIRST_BAM="${SVABA_ARGS[$((i+1))]}" ;;
+  esac
 done
 
 # ---------------------------------------- default hg38 6-way partition ---
@@ -263,8 +295,8 @@ run_cmd() {
 # STEP 1: Create worker VMs
 # ================================================================
 echo "============================================================"
-echo "svaba_cloud.sh: launching $PARTITIONS workers"
-echo "  machine=$MACHINE zone=$ZONE image=$IMAGE"
+echo "svaba_cloud.sh: $PARTITIONS shards"
+echo "  machine=$MACHINE zone=$ZONE image=$IMAGE max_hours=$MAX_HOURS spot=$SPOT"
 echo "  data_disk=$DATA_DISK bucket=$BUCKET id=$ID"
 echo "  svaba args: ${SVABA_ARGS_STR}"
 echo "============================================================"
@@ -272,31 +304,65 @@ echo "============================================================"
 SCRIPT_TMPDIR=$(mktemp -d)
 trap 'rm -rf "$SCRIPT_TMPDIR"' EXIT
 
-# --- spot + bam-params plumbing ---
-SPOT_ARGS=()
-[[ $SPOT -eq 1 ]] && SPOT_ARGS=(--provisioning-model=SPOT --instance-termination-action=DELETE --no-restart-on-failure)
+# --- lifetime cap + spot + bam-params plumbing ---
+# --max-run-duration is enforced by GCP itself, so it holds even if the worker's
+# own script hangs or this orchestrator dies. DELETE (not STOP) so no disk lingers.
+LIFE_ARGS=(--max-run-duration="${MAX_HOURS}h" --instance-termination-action=DELETE)
+[[ $SPOT -eq 1 ]] && LIFE_ARGS+=(--provisioning-model=SPOT --no-restart-on-failure)
 BP_FETCH=""; BP_ARG=""
 if [[ -n "$BAM_PARAMS_GCS" ]]; then
   BP_FETCH="echo 'fetching bam-params'; gsutil cp ${BAM_PARAMS_GCS} /tmp/bam_params.tsv"
   BP_ARG="--bam-params /tmp/bam_params.tsv"
 fi
 
+vm_name() { echo "svaba-${GCP_ID}-worker-${1}"; }
+
 # create one worker VM for partition $1
 create_worker() {
   local i=$1
-  local vm="svaba-${GCP_ID}-worker-${i}"
+  local vm; vm=$(vm_name "$i")
   local SCRIPT_FILE="${SCRIPT_TMPDIR}/startup_${i}.sh"
-  # by default each worker deletes itself once its shard's done-marker is written,
-  # so a finished shard stops billing immediately (no waiting for slow siblings,
-  # and it works even if this orchestrator isn't running). --keep-vms opts out.
-  local SELF_DELETE=""
+  # by default each worker deletes itself once its shard is done OR has failed,
+  # so it stops billing immediately (no waiting for slow siblings, and it works
+  # even if this orchestrator isn't running). --keep-vms opts out (for debugging;
+  # the --max-hours cap still deletes it eventually).
+  local SELF_DELETE="echo 'keep-vms: leaving VM up'"
   if [[ $KEEP_VMS -eq 0 ]]; then
-    SELF_DELETE="echo 'shard done -- self-deleting to stop billing'; gcloud compute instances delete \$(hostname) --zone=${ZONE} --quiet || sudo shutdown -h now"
+    SELF_DELETE="gcloud compute instances delete \$(hostname) --zone=${ZONE} --quiet || shutdown -h now"
   fi
   cat > "$SCRIPT_FILE" <<STARTUP_EOF
 #!/bin/bash
 exec > /var/log/svaba_startup.log 2>&1
 set -euxo pipefail
+PART_ID="${ID}_part${i}"
+# Whatever happens (svaba crash, OOM kill of svaba, mount failure, upload
+# failure), leave a marker + the full log in the bucket and release the VM.
+finish() {
+  rc=\$?
+  set +e
+  if [ \$rc -eq 0 ]; then
+    echo "=== worker ${i} complete at \$(date) ==="
+  else
+    echo "=== worker ${i} FAILED rc=\$rc at \$(date) ==="
+    dmesg | grep -iE 'out of memory|oom-kill|killed process' | tail -5
+    free -g; df -h /mnt/output
+    gsutil -q cp /var/log/svaba_startup.log ${BUCKET}/\${PART_ID}.worker.log
+    echo "FAILED rc=\$rc \$(date -u +%FT%TZ)" | gsutil -q cp - ${STATUS}/part${i}.failed
+  fi
+  ${SELF_DELETE}
+}
+trap finish EXIT
+# Heartbeat for the status page (svaba_cloud_status.py): once a minute write
+# "<shard> <windows done> <windows total> <time>" to the status dir.
+(
+  set +ex
+  while sleep 60; do
+    tot=\$(grep -m1 -o 'running on [0-9,]* chunks' /mnt/output/\${PART_ID}.startup.log 2>/dev/null | tr -dc 0-9)
+    [ -n "\$tot" ] || continue
+    n=\$(( \$(wc -l < /mnt/output/\${PART_ID}.runtime.txt 2>/dev/null || echo 1) - 1 ))
+    echo "${i} \$n \$tot \$(date -u +%FT%TZ)" | gsutil -q cp - ${STATUS}/part${i}.progress
+  done
+) >/dev/null 2>&1 &
 echo "=== svaba worker ${i} starting at \$(date) ==="
 mkdir -p ${MOUNT} /mnt/output
 # Mount the data disk by its STABLE device-name (svaba-data, set in --disk), not
@@ -317,90 +383,140 @@ done
 echo "mounted: \$(mount | grep ${MOUNT})"
 ls ${MOUNT}/
 ${BP_FETCH}
-PART_ID="${ID}_part${i}"
 cd /mnt/output
-echo "=== starting svaba at \$(date) ==="
-stdbuf -oL -eL svaba run \\
+svaba --version || true
+# jemalloc when the image has it (large win over glibc malloc at >= 16 threads)
+JEM=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+PRE=()
+[ -f \$JEM ] && PRE=(env LD_PRELOAD=\$JEM MALLOC_CONF=background_thread:true,dirty_decay_ms:10000)
+echo "=== starting svaba at \$(date) (allocator: \${PRE[*]:-glibc}) ==="
+stdbuf -oL -eL "\${PRE[@]}" svaba run \\
   ${SVABA_ARGS_STR} ${BP_ARG} \\
   -k ${REGIONS[$((i-1))]} \\
   -a \${PART_ID} \\
   2>&1 | tee \${PART_ID}.startup.log
 echo "=== svaba finished at \$(date) ==="
 ls -lh /mnt/output/
-gsutil -m cp \\
-  \${PART_ID}.bps.txt.gz \${PART_ID}.log \${PART_ID}.startup.log \\
-  \${PART_ID}.contigs.bam \${PART_ID}.runtime.txt ${BUCKET}/
-for f in \${PART_ID}.discordant.bam \${PART_ID}.corrected.bam \${PART_ID}.r2c.db; do
-  [[ -f "\$f" ]] && gsutil cp "\$f" ${BUCKET}/ || true
-done
-echo "DONE" | gsutil cp - ${BUCKET}/.done_part${i}
-echo "=== worker ${i} complete ==="
-${SELF_DELETE}
+[ -s \${PART_ID}.bps.txt.gz ] || { echo "FATAL: no bps.txt.gz written"; exit 1; }
+# Upload EVERYTHING the shard wrote (bps, contigs.bam, runtime.txt,
+# discordant.txt.gz, bamqc.tsv, learn tables, logs, per-thread --dump-reads
+# BAMs / r2c.db). The done-marker is written only after this succeeds.
+gsutil -m cp \${PART_ID}.* ${BUCKET}/
+gsutil -q rm ${STATUS}/part${i}.failed 2>/dev/null || true
+echo "DONE \$(date -u +%FT%TZ)" | gsutil -q cp - ${STATUS}/part${i}.done
 STARTUP_EOF
   echo "  creating $vm  regions=${REGIONS[$((i-1))]}"
   run_cmd gcloud compute instances create "$vm" \
     --zone="$ZONE" --machine-type="$MACHINE" --image="$IMAGE" \
     --disk="name=${DATA_DISK},mode=ro,device-name=svaba-data" \
     --boot-disk-size="$BOOT_DISK_SIZE" --scopes=storage-rw,compute-rw \
-    ${SPOT_ARGS[@]+"${SPOT_ARGS[@]}"} \
+    "${LIFE_ARGS[@]}" \
     --metadata-from-file=startup-script="$SCRIPT_FILE"
 }
 
 delete_worker() {
   # tolerant: workers self-delete on completion, so this is a fallback that may
   # find the VM already gone (--keep-vms, a failed shard, or a slow self-delete).
-  run_cmd gcloud compute instances delete "svaba-${GCP_ID}-worker-${1}" --zone="$ZONE" --quiet || true
+  run_cmd gcloud compute instances delete "$(vm_name "$1")" --zone="$ZONE" --quiet 2>/dev/null || true
 }
 
-# wait until ${BUCKET}/.done_part<i> exists for every i in "$@"
-poll_parts() {
-  while true; do
-    local have; have=$(gsutil ls "${BUCKET}/.done_part*" 2>/dev/null || true)
-    local missing=0 i
-    for i in "$@"; do echo "$have" | grep -q "/\.done_part${i}\$" || missing=$((missing+1)); done
-    [[ $missing -eq 0 ]] && { echo "  all $# done"; return 0; }
-    echo "  $(date +%H:%M:%S)  $missing of $# not yet done"
-    sleep 60
-  done
-}
+markers() { gsutil ls "${STATUS}/" 2>/dev/null || true; }
+has_marker() { grep -q "/part${2}\.${3}\$" <<< "$1"; }   # <listing> <i> <done|failed>
 
-if [[ "$MAX_CONCURRENT" -le 0 ]]; then
-  # ---- all-at-once (original behavior) ----
-  for i in $(seq 1 "$PARTITIONS"); do create_worker "$i"; [[ $i -lt $PARTITIONS ]] && sleep 5; done
-  echo "all $PARTITIONS VMs created"
-  if [[ $DRY_RUN -eq 0 ]]; then
-    echo "waiting for workers (checking .done_part* every 60s)..."
-    poll_parts $(seq 1 "$PARTITIONS")
-    if [[ $KEEP_VMS -eq 0 ]]; then
-      echo "deleting workers..."; for i in $(seq 1 "$PARTITIONS"); do delete_worker "$i" & done; wait
-    fi
+# Classify shard $1 from a marker listing ($2) and a VM listing ($3) into ST:
+# done | failed | lost | running. "lost" = its VM no longer exists and it left no
+# marker (spot preemption, the --max-hours cap, a manual delete, or the create
+# call itself failed). Two consecutive sightings are required so a marker written
+# just before self-delete is not misread. (Sets a global, not stdout: it must not
+# run in a subshell or GONE_SEEN would be forgotten.)
+declare -A GONE_SEEN=()
+ST=""
+shard_state() {
+  local i=$1
+  if has_marker "$2" "$i" done; then ST=done
+  elif has_marker "$2" "$i" failed; then ST=failed
+  elif [[ "$3" != "?" ]] && ! grep -qx "$(vm_name "$i")" <<< "$3"; then
+    if [[ -n "${GONE_SEEN[$i]:-}" ]]; then ST=lost; else GONE_SEEN[$i]=1; ST=running; fi
+  else
+    unset "GONE_SEEN[$i]"; ST=running
   fi
+}
+
+# ---- which shards to run ----
+TODO=()
+if [[ $RESUME -eq 1 && $DRY_RUN -eq 0 ]]; then
+  have=$(markers)
+  for i in $(seq 1 "$PARTITIONS"); do has_marker "$have" "$i" done || TODO+=("$i"); done
+  echo "resume: $(( PARTITIONS - ${#TODO[@]} )) of $PARTITIONS shards already done; ${#TODO[@]} to run"
+  # a shard being re-run must not keep its old failed marker
+  for i in ${TODO[@]+"${TODO[@]}"}; do gsutil -q rm "${STATUS}/part${i}.failed" 2>/dev/null || true; done
 else
-  # ---- bounded-concurrency: waves of <= MAX_CONCURRENT VMs ----
-  echo "wave mode: $PARTITIONS shards, <= $MAX_CONCURRENT VMs running at once"
-  s=1
-  while [[ $s -le $PARTITIONS ]]; do
-    e=$(( s + MAX_CONCURRENT - 1 )); [[ $e -gt $PARTITIONS ]] && e=$PARTITIONS
-    wave=($(seq "$s" "$e"))
-    echo "--- wave: workers ${s}..${e} (of $PARTITIONS) ---"
-    for i in "${wave[@]}"; do create_worker "$i"; sleep 3; done
-    if [[ $DRY_RUN -eq 0 ]]; then
-      poll_parts "${wave[@]}"
-      if [[ $KEEP_VMS -eq 0 ]]; then for i in "${wave[@]}"; do delete_worker "$i" & done; wait; fi
-    fi
-    s=$(( e + 1 ))
-  done
+  TODO=($(seq 1 "$PARTITIONS"))
+  [[ $DRY_RUN -eq 0 ]] && { gsutil -m -q rm "${STATUS}/**" 2>/dev/null || true; }
 fi
 
-# Clean up done markers
-[[ $DRY_RUN -eq 0 ]] && gsutil -m rm "${BUCKET}/.done_part*" 2>/dev/null || true
+# ---- rolling pool: keep up to MAX_CONCURRENT workers alive; as soon as one
+# shard reaches a terminal state the next queued shard is launched (no waiting
+# for the slowest member of a "wave"). MAX_CONCURRENT=0 -> all at once.
+FAILED_PARTS=()
+if [[ ${#TODO[@]} -gt 0 ]]; then
+  POOL=$MAX_CONCURRENT
+  [[ "$POOL" -le 0 ]] && POOL=${#TODO[@]}
+  echo "launching ${#TODO[@]} shards, <= $POOL VMs running at once"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    for i in "${TODO[@]}"; do create_worker "$i"; done
+  else
+    next=0; ndone=0; t0=$SECONDS
+    declare -A RUNNING=()
+    while :; do
+      # top up the pool
+      while [[ ${#RUNNING[@]} -lt $POOL && $next -lt ${#TODO[@]} ]]; do
+        i=${TODO[$next]}; next=$((next+1))
+        create_worker "$i" || echo "  WARNING: could not create worker $i (quota? capacity? disk attach limit?)"
+        RUNNING[$i]=$SECONDS
+        sleep 2
+      done
+      [[ ${#RUNNING[@]} -eq 0 ]] && break
+      sleep 60
+      have=$(markers)
+      vms=$(gcloud compute instances list --filter="name~^svaba-${GCP_ID}-worker-" \
+              --format='value(name)' 2>/dev/null || echo "?")
+      for i in "${!RUNNING[@]}"; do
+        shard_state "$i" "$have" "$vms"; st=$ST
+        # belt and braces: GCP should have deleted the VM by now
+        if [[ $st == running ]] && (( SECONDS - RUNNING[$i] > MAX_HOURS * 3600 + 1800 )); then st=lost; fi
+        case $st in
+          done)        ndone=$((ndone+1)); echo "  shard $i done after $(( (SECONDS - RUNNING[$i]) / 60 )) min" ;;
+          failed|lost) FAILED_PARTS+=("$i"); echo "  shard $i $st after $(( (SECONDS - RUNNING[$i]) / 60 )) min" ;;
+          *) continue ;;
+        esac
+        unset "RUNNING[$i]"
+        # workers self-delete; this only catches stragglers
+        [[ $KEEP_VMS -eq 0 ]] && delete_worker "$i" &
+      done
+      echo "  $(date +%H:%M:%S)  done=$ndone failed/lost=${#FAILED_PARTS[@]} running=${#RUNNING[@]} queued=$(( ${#TODO[@]} - next ))  elapsed=$(( (SECONDS - t0) / 60 )) min"
+    done
+    wait
+  fi
+fi
+
+if [[ ${#FAILED_PARTS[@]} -gt 0 ]]; then
+  echo "============================================================"
+  echo "INCOMPLETE: ${#FAILED_PARTS[@]} of $PARTITIONS shards did not finish: ${FAILED_PARTS[*]}"
+  echo "  failed shards upload their log to ${BUCKET}/${ID}_part<i>.worker.log;"
+  echo "  shards with no log were preempted (spot) or hit --max-hours ${MAX_HOURS}h."
+  echo "  Re-run the SAME command with --resume to launch only the missing shards."
+  echo "  No merge was done."
+  echo "============================================================"
+  exit 1
+fi
 
 # ================================================================
-# STEP 4: Merge + postprocess (optional, --merge)
+# STEP 2: Gather: merge + postprocess (+ tovcf)   (optional, --merge)
 # ================================================================
 if [[ $DO_MERGE -eq 1 ]]; then
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "[dry-run] would merge ${PARTITIONS} partitions from ${BUCKET}/"
+    echo "[dry-run] would merge ${PARTITIONS} partitions from ${BUCKET}/ with '${SVABA_BIN} postprocess'"
     echo "svaba_cloud.sh: finished"
     exit 0
   fi
@@ -408,68 +524,98 @@ if [[ $DO_MERGE -eq 1 ]]; then
   echo "============================================================"
   echo "MERGE: downloading and postprocessing"
   echo "============================================================"
+  command -v "$SVABA_BIN" >/dev/null || { echo "svaba binary '$SVABA_BIN' not found (use --svaba PATH)" >&2; exit 2; }
+  command -v samtools >/dev/null || { echo "samtools not found (needed for the merge)" >&2; exit 2; }
+  "$SVABA_BIN" --version 2>&1 | head -1 || true
 
   MERGE_DIR="${ID}_cloud_merge"
-  mkdir -p "$MERGE_DIR"
+  mkdir -p "$MERGE_DIR/parts"
   cd "$MERGE_DIR"
 
-  # Download all bps.txt.gz files
+  # Lean per-shard outputs (always present). The big --dump-reads files are
+  # fetched separately below, only if they exist.
+  echo "downloading shard outputs..."
+  for suf in bps.txt.gz contigs.bam runtime.txt discordant.txt.gz bamqc.tsv log; do
+    gsutil -m -q cp "${BUCKET}/${ID}_part*.${suf}" parts/ 2>/dev/null || true
+  done
   for i in $(seq 1 "$PARTITIONS"); do
-    gsutil cp "${BUCKET}/${ID}_part${i}.bps.txt.gz" .
+    [[ -s "parts/${ID}_part${i}.bps.txt.gz" ]] || { echo "MERGE ABORTED: missing bps.txt.gz for shard $i" >&2; exit 1; }
   done
 
-  # Concatenate (gzip is concat-safe per RFC 1952)
+  # bps.txt.gz: ONE header line, then every shard's rows. (Each shard file starts
+  # with its own '#chr1...' header; svaba postprocess only recognises a header on
+  # the very first line, so later ones must not be left in as data rows.)
   echo "concatenating ${PARTITIONS} bps.txt.gz files..."
-  cat ${ID}_part*.bps.txt.gz > "${ID}.bps.txt.gz"
+  # (one pass, no early-exiting `head`: that would SIGPIPE gzip under pipefail)
+  for i in $(seq 1 "$PARTITIONS"); do gzip -dc "parts/${ID}_part${i}.bps.txt.gz"; done \
+    | awk 'NR == 1 || !/^#/' | gzip -c > "${ID}.bps.txt.gz"
 
-  # Merge contigs BAMs
-  echo "downloading and merging contigs BAMs..."
-  CONTIG_BAMS=()
+  # discordant.txt.gz: one header line, then every shard's rows (postprocess
+  # Phase 3b also only recognises a header on the first line). Phase 3b then
+  # reduces it to one row per cluster id, coordinate-sorted.
+  DISC=()
   for i in $(seq 1 "$PARTITIONS"); do
-    gsutil cp "${BUCKET}/${ID}_part${i}.contigs.bam" .
-    CONTIG_BAMS+=("${ID}_part${i}.contigs.bam")
+    [[ -f "parts/${ID}_part${i}.discordant.txt.gz" ]] && DISC+=("parts/${ID}_part${i}.discordant.txt.gz")
   done
-  samtools merge -f "${ID}.contigs.bam" "${CONTIG_BAMS[@]}"
-  rm -f "${CONTIG_BAMS[@]}"
-
-  # Merge runtime.txt (just cat, first file has the header)
-  echo "merging runtime.txt..."
-  gsutil cp "${BUCKET}/${ID}_part1.runtime.txt" "${ID}.runtime.txt"
-  for i in $(seq 2 "$PARTITIONS"); do
-    gsutil cp "${BUCKET}/${ID}_part${i}.runtime.txt" tmp_rt.txt
-    tail -n +2 tmp_rt.txt >> "${ID}.runtime.txt"
-    rm -f tmp_rt.txt
-  done
-
-  # Merge optional r2c.txt.gz if present
-  R2C_FILES=()
-  for i in $(seq 1 "$PARTITIONS"); do
-    if gsutil -q stat "${BUCKET}/${ID}_part${i}.r2c.txt.gz" 2>/dev/null; then
-      gsutil cp "${BUCKET}/${ID}_part${i}.r2c.txt.gz" .
-      R2C_FILES+=("${ID}_part${i}.r2c.txt.gz")
-    fi
-  done
-  if [[ ${#R2C_FILES[@]} -gt 0 ]]; then
-    echo "merging ${#R2C_FILES[@]} r2c.txt.gz files..."
-    cat "${R2C_FILES[@]}" > "${ID}.r2c.txt.gz"
-    rm -f "${R2C_FILES[@]}"
+  if [[ ${#DISC[@]} -gt 0 ]]; then
+    gzip -dc "${DISC[@]}" | awk 'NR == 1 || !/^chr1\tpos1\t/' | gzip -c > "${ID}.discordant.txt.gz"
   fi
 
-  # Postprocess
-  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-  if [[ -x "${SCRIPT_DIR}/svaba_postprocess.sh" ]]; then
-    echo "running svaba_postprocess.sh..."
-    "${SCRIPT_DIR}/svaba_postprocess.sh" -t "$THREADS" -m 4G "$ID"
+  # contigs.bam: raw shard BAMs are NOT coordinate-sorted, so concatenate
+  # (samtools cat), don't `samtools merge`; postprocess sorts + indexes.
+  echo "concatenating contigs BAMs..."
+  CONTIG_BAMS=()
+  for i in $(seq 1 "$PARTITIONS"); do
+    [[ -s "parts/${ID}_part${i}.contigs.bam" ]] && CONTIG_BAMS+=("parts/${ID}_part${i}.contigs.bam")
+  done
+  [[ ${#CONTIG_BAMS[@]} -gt 0 ]] && samtools cat -o "${ID}.contigs.bam" "${CONTIG_BAMS[@]}"
+
+  # runtime.txt: header from the first shard, rows from all
+  echo "merging runtime.txt..."
+  head -n 1 "parts/${ID}_part1.runtime.txt" > "${ID}.runtime.txt"
+  for i in $(seq 1 "$PARTITIONS"); do
+    [[ -f "parts/${ID}_part${i}.runtime.txt" ]] && tail -n +2 "parts/${ID}_part${i}.runtime.txt" >> "${ID}.runtime.txt"
+  done
+
+  # bamqc.tsv is a per-BAM table (the same in every shard when --bam-params-gcs
+  # is used; otherwise each shard learned its own -- keep shard 1's, and the rest
+  # stay in parts/ for inspection)
+  [[ -f "parts/${ID}_part1.bamqc.tsv" ]] && cp "parts/${ID}_part1.bamqc.tsv" "${ID}.bamqc.tsv"
+
+  # --dump-reads outputs: shards upload per-thread files
+  # (${ID}_part<i>.thread<N>.{discordant,corrected}.bam / .r2c.db). Renumber them
+  # to ${ID}.thread<i*1000+N>.* so postprocess Phase 0 merges them like the
+  # per-thread files of a single run.
+  if gsutil -q ls "${BUCKET}/${ID}_part*.thread*" >/dev/null 2>&1; then
+    echo "downloading --dump-reads per-thread files (can be large)..."
+    gsutil -m -q cp "${BUCKET}/${ID}_part*.thread*" parts/
+    for f in parts/${ID}_part*.thread*; do
+      b=${f##*/}; rest=${b#${ID}_part}          # <i>.thread<N>.<suffix>
+      i=${rest%%.*}; rest=${rest#*.thread}       # <N>.<suffix>
+      n=${rest%%.*}; suf=${rest#*.}
+      mv "$f" "${ID}.thread$(( i * 1000 + n )).${suf}"
+    done
+  fi
+
+  echo "running ${SVABA_BIN} postprocess..."
+  "$SVABA_BIN" postprocess -i "$ID" -t "$THREADS" -m 2G 2>&1 | tee "${ID}.postprocess.log"
+
+  # tovcf needs the reference and one BAM (header only); run it when both are
+  # visible from this machine at the paths the workers used.
+  TOVCF_CMD=("$SVABA_BIN" tovcf -i "${ID}.bps.sorted.dedup.txt.gz" -b "$FIRST_BAM" -G "$REF_FA" -a "$ID")
+  if [[ -n "$REF_FA" && -f "$REF_FA" && -n "$FIRST_BAM" && -f "$FIRST_BAM" ]]; then
+    echo "running ${SVABA_BIN} tovcf..."
+    "${TOVCF_CMD[@]}" 2>&1 | tee "${ID}.tovcf.log"
   else
-    echo "svaba_postprocess.sh not found at ${SCRIPT_DIR}; skipping"
-    echo "run manually: scripts/svaba_postprocess.sh -t 8 -m 4G ${ID}"
+    echo "tovcf skipped (reference / BAM not present at the worker paths on this machine). Run:"
+    echo "  ${SVABA_BIN} tovcf -i ${ID}.bps.sorted.dedup.txt.gz -b <any input BAM> -G <ref.fa> -a ${ID}"
   fi
 
   echo "============================================================"
   echo "DONE. Merged outputs in: $(pwd)"
-  echo "  ${ID}.bps.sorted.dedup.txt.gz"
-  echo "  ${ID}.contigs.bam"
-  echo "  ${ID}.runtime.txt"
+  echo "  ${ID}.bps.sorted.dedup.txt.gz  (+ .pass / .pass.somatic)"
+  echo "  ${ID}.contigs.bam  ${ID}.runtime.txt  ${ID}.discordant.txt.gz"
+  echo "  per-shard originals: parts/   (bucket copy: ${BUCKET}/${ID}_part*)"
   echo "============================================================"
 fi
 
