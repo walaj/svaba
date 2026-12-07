@@ -949,6 +949,7 @@ void BreakPoint::splitCoverage(svabaReadPtrVector& bav) {
 
   // unique split-read source-fragment count for the DUPREADS gate
   nsplit_starts = static_cast<int>(split_starts.size());
+  split_start_set = std::move(split_starts);
 
     // process valid reads
   for (auto& i : bav) {
@@ -1704,6 +1705,21 @@ void BreakPoint::score_somatic(double error_fwd) {
   
 }
 
+// Contig-alignment confidence of a breakend with Rule E (XS/AS uniqueness,
+// ContigAlignmentScore.cpp) taken out. Rebuilt from the dumped columns
+// (contig_conf, as, sub) so a refilter re-scores identically. Exact only when
+// contig_conf > 0: at 0 the penalties were clamped (dead tie XS == AS, a local
+// competitor, or other rules on top), and 0 is returned.
+static double contigConfWithoutXs(const BreakEnd& b) {
+  if (b.contig_conf <= 0.0) return 0.0;
+  double pen = 0.0;
+  if (b.as > 0 && b.sub >= 0) {
+    const double r = static_cast<double>(b.sub) / static_cast<double>(b.as);
+    if (r > 0.80) pen = (r - 0.80) / 0.20;
+  }
+  return std::min(1.0, b.contig_conf + pen);
+}
+
 void BreakPoint::score_assembly_dscrd() {
 
   int this_mapq1 = b1.mapq;
@@ -1747,8 +1763,15 @@ void BreakPoint::score_assembly_dscrd() {
     else 
     confidence = "PASS";
     }*/
-  else if (min_cc < svaba::kContigConfPassThreshold) 
-    confidence = "WEAKCONTIG";
+  else if (min_cc < svaba::kContigConfPassThreshold) {
+    // 2.7.1: a near-equal second placement (Rule E) is not, alone, a reason to
+    // veto here. This path has a discordant cluster joining the same two loci
+    // (independent of the contig placement) and both ends already have
+    // MAPQ >= 10 (LOWMAPQ above). Still vetoed: any other rule pushing the
+    // confidence under the threshold, a dead tie, or a local competitor.
+    const double cc_no_xs = std::min(contigConfWithoutXs(b1), contigConfWithoutXs(b2));
+    confidence = cc_no_xs >= svaba::kContigConfPassThreshold ? "PASS" : "WEAKCONTIG";
+  }
   else 
     confidence = "PASS";
 }

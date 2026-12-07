@@ -81,6 +81,7 @@
 
 #include "R2CDatabase.h"     // SQLite merge for per-thread r2c.db files (v4)
 #include "SvabaOptions.h"  // SVABA_VERSION
+#include "SvabaUtils.h"    // requireMemHeadroom
 
 namespace {
 
@@ -138,11 +139,15 @@ struct Opts {
   // maxlod floor for non-INDEL rows entering the .pass/.pass.somatic bps
   // files. Not a FILTER flag: the row keeps conf=PASS in bps.txt.gz and the
   // dedup file, so the threshold stays a tunable sensitivity/specificity knob.
+  std::string table_mem;            // --table-mem; empty = auto
   double      sv_maxlod  = kDefaultSvMaxlod;
   bool        sv_maxlod_given = false;
+  // same, for INDEL rows
+  double      indel_maxlod = kDefaultIndelMaxlod;
+  bool        indel_maxlod_given = false;
 };
 
-enum { OPT_SORT_ONLY = 1000, OPT_DEDUP_ONLY, OPT_MEM, OPT_SPLIT, OPT_SV_MAXLOD };
+enum { OPT_SORT_ONLY = 1000, OPT_DEDUP_ONLY, OPT_MEM, OPT_SPLIT, OPT_SV_MAXLOD, OPT_TABLE_MEM, OPT_INDEL_MAXLOD };
 
 const char* kShortOpts = "hi:t:m:v:";
 const struct option kLongOpts[] = {
@@ -155,6 +160,8 @@ const struct option kLongOpts[] = {
   { "dedup-only", no_argument,       nullptr, OPT_DEDUP_ONLY },
   { "split",      no_argument,       nullptr, OPT_SPLIT      },
   { "sv-maxlod",  required_argument, nullptr, OPT_SV_MAXLOD  },
+  { "indel-maxlod", required_argument, nullptr, OPT_INDEL_MAXLOD },
+  { "table-mem",  required_argument, nullptr, OPT_TABLE_MEM  },
   { nullptr, 0, nullptr, 0 }
 };
 
@@ -182,8 +189,14 @@ void printUsage() {
     "      --sv-maxlod <x>       maxlod cutoff for SVs (non-INDEL) written to\n"
     "                            ${ID}.bps.sorted.dedup.pass[.somatic].txt.gz.\n"
     "                            Rows below it stay PASS in the dedup file; this\n"
-    "                            only trims the final call set. Indels are gated\n"
-    "                            by LOWLOD in svaba run instead. [8, recommended]\n"
+    "                            only trims the final call set. [8, recommended]\n"
+    "      --indel-maxlod <x>    Same, for indels (on top of the LOWLOD gate of\n"
+    "                            svaba run). [3, recommended]\n"
+    "      --table-mem <str>     Memory budget for sorting the bps and discordant\n"
+    "                            tables (e.g. 4G). A table over the budget is\n"
+    "                            sorted through temp files beside the outputs,\n"
+    "                            like sort(1); the result is the same.\n"
+    "                            [40% of available memory]\n"
     "  -v, --verbose <0-3>       Verbosity. [1]\n"
     "  -h, --help                This message.\n";
 }
@@ -203,6 +216,7 @@ Opts parseOpts(int argc, char** argv) {
       case OPT_SORT_ONLY:  o.sort_only  = true; break;
       case OPT_DEDUP_ONLY: o.dedup_only = true; break;
       case OPT_SPLIT:      o.split      = true; break;
+      case OPT_TABLE_MEM: arg >> o.table_mem; break;
       case OPT_SV_MAXLOD:
         if (!(arg >> o.sv_maxlod)) {
           std::cerr << "ERROR: --sv-maxlod needs a number (recommended: "
@@ -210,6 +224,14 @@ Opts parseOpts(int argc, char** argv) {
           std::exit(EXIT_FAILURE);
         }
         o.sv_maxlod_given = true;
+        break;
+      case OPT_INDEL_MAXLOD:
+        if (!(arg >> o.indel_maxlod)) {
+          std::cerr << "ERROR: --indel-maxlod needs a number (recommended: "
+                    << kDefaultIndelMaxlod << ")\n";
+          std::exit(EXIT_FAILURE);
+        }
+        o.indel_maxlod_given = true;
         break;
       default: printUsage(); std::exit(EXIT_FAILURE);
     }
@@ -543,23 +565,19 @@ void runMergePhase(const std::string& id, int threads, int verbose) {
 //
 // Replaces the GNU sort + awk pipeline from svaba_postprocess.sh step 3.
 //
-// Approach:
-//   1. Decompress bps.txt.gz into a contiguous slab (one big vector<char>).
-//   2. Build a lightweight index: one BpsSortEntry per line with parsed sort
-//      keys (chr1_id, pos1, strand1, chr2_id, pos2, strand2, maxlod) plus
-//      offset/length into the slab. ~28 bytes per entry.
-//   3. std::sort the index by the same key order as the shell script:
-//      chr1(V), pos1(n), strand1, chr2(V), pos2(n), strand2, maxlod(desc).
-//   4. Single pass over the sorted index to write three gzipped outputs:
-//      - .bps.sorted.txt.gz         (all rows, sorted)
-//      - .bps.sorted.dedup.txt.gz   (first row per unique breakpoint pair)
-//      - .bps.sorted.dedup.pass.txt.gz (PASS only from the dedup set)
-//      - .bps.sorted.dedup.pass.somatic.txt.gz (PASS + somatic)
+// Approach (see sortDedupFilterBps): rows go through a memory-bounded sorter
+// (TableSorter: in memory up to the --table-mem budget, sorted temp runs +
+// k-way merge past it), in the shell script's key order
+//   chr1(V), pos1(n), strand1, chr2(V), pos2(n), strand2, maxlod(desc), line.
+// The merged rows are written to .bps.sorted.txt.gz; the winner of each
+// breakpoint pair is found with a second bounded sort of one small record per
+// row; .bps.sorted.txt.gz is then read back to write
+//   .bps.sorted.dedup.txt.gz              (one row per unique breakpoint pair)
+//   .bps.sorted.dedup.pass.txt.gz         (PASS only from the dedup set)
+//   .bps.sorted.dedup.pass.somatic.txt.gz (PASS + somatic)
 //
-// Memory: slab ≈ uncompressed size of bps.txt.gz (typically 25-500 MB for WGS;
-//         ~5 GB for a 7-sample WGS, hence 64-bit offsets),
-//         index ≈ 28 bytes × N_lines (typically 1-30 MB). Well within modern
-//         machine RAM for even the noisiest runs.
+// Memory: the budget (default 40% of available memory) + one bit per row +
+// the PASS cname sets, whatever the size of the table.
 //
 // Version-sort (V) for chromosome names: we parse chrN → numeric ID using the
 // standard human convention (chr1=1..chr22=22, chrX=23, chrY=24, chrM=25,
@@ -613,59 +631,6 @@ int chrSortKey(std::string_view name) {
   return 1000;  // all unknowns tie here; comparator breaks tie lexicographically
 }
 
-struct BpsSortEntry {
-  int32_t  chr1_key;    // chrSortKey(chr1)
-  int32_t  pos1;
-  int32_t  chr2_key;
-  int32_t  pos2;
-  char     strand1;
-  char     strand2;
-  float    maxlod;      // for descending sort; float precision is fine
-  float    somlod;      // somatic LOD; dedup's last tie-break (keep lowest)
-  bool     pass = false; // confidence == "PASS"; dedup prefers PASS rows
-  uint64_t offset;      // byte offset into slab (64-bit: multi-sample WGS slabs exceed 4 GiB)
-  uint32_t length;      // line length (excl newline)
-  // For tie-breaking unknown chromosomes lexicographically, we store
-  // short views. These point into the slab, so they're valid as long as
-  // the slab is alive.
-  std::string_view chr1_name;
-  std::string_view chr2_name;
-};
-
-// Comparator: chr1(V asc), pos1(n asc), strand1(asc), chr2(V asc), pos2(n asc),
-//             strand2(asc), maxlod(desc).
-struct BpsSortCmp {
-  const char* slab = nullptr;   // base of the line slab, for the final tie-break
-  bool operator()(const BpsSortEntry& a, const BpsSortEntry& b) const {
-    if (a.chr1_key != b.chr1_key) return a.chr1_key < b.chr1_key;
-    // Tie-break unknowns lexicographically.
-    if (a.chr1_key >= 1000 && a.chr1_name != b.chr1_name)
-      return a.chr1_name < b.chr1_name;
-    if (a.pos1 != b.pos1) return a.pos1 < b.pos1;
-    if (a.strand1 != b.strand1) return a.strand1 < b.strand1;
-    if (a.chr2_key != b.chr2_key) return a.chr2_key < b.chr2_key;
-    if (a.chr2_key >= 1000 && a.chr2_name != b.chr2_name)
-      return a.chr2_name < b.chr2_name;
-    if (a.pos2 != b.pos2) return a.pos2 < b.pos2;
-    if (a.strand2 != b.strand2) return a.strand2 < b.strand2;
-    // maxlod descending (so highest comes first within same breakpoint pair).
-    if (a.maxlod != b.maxlod) return a.maxlod > b.maxlod;
-    // Final total-order tie-break on the raw line bytes. std::sort is unstable,
-    // and equal-key rows arrive in worker-thread-emission order (nondeterministic
-    // at -p>1), so without this two runs could order tied rows differently --
-    // making a plain `diff` of .bps.sorted.txt.gz spuriously differ even though
-    // the call set is identical. Line content is now fully deterministic
-    // (deterministic bp_id + calls), so memcmp gives a stable total order.
-    if (slab) {
-      const uint32_t m = std::min(a.length, b.length);
-      const int c = std::memcmp(slab + a.offset, slab + b.offset, m);
-      if (c != 0) return c < 0;
-      return a.length < b.length;
-    }
-    return false;
-  }
-};
-
 // Get the Nth tab-separated field from a line (0-based). Returns empty view
 // if col is out of range.
 std::string_view getField(const char* line, uint32_t len, int col) {
@@ -707,6 +672,343 @@ float parseFloat(std::string_view sv) {
   return std::strtof(buf, nullptr);
 }
 
+// ---------- memory-bounded line sorter (like sort(1)) ----------
+//
+// The bps and discordant tables used to be sorted wholly in memory (osteo7,
+// 7 BAMs: 8.6M bps rows = 5.5 GB), so the table size a machine could
+// postprocess was set by its RAM. TableSorter keeps rows in memory up to a
+// byte budget; when the budget is reached the rows held are sorted and
+// written to a temp run file (gzip level 1, beside the outputs), and drain()
+// k-way merges the runs. A table under the budget never touches disk.
+//
+//   Key   trivially copyable sort key, computed once per row
+//   Less  bool(const Key&, std::string_view, const Key&, std::string_view),
+//         a strict TOTAL order (tie-break on the line bytes), so the merged
+//         order is the same whatever the budget
+//
+// A row may be a key with an empty line (fixed-size records).
+
+// Budget for one table sort, bytes. --table-mem / SVABA_TABLE_MEM; 0 = auto
+// (40% of MemAvailable, at least 256 MB; 2 GB when /proc/meminfo is absent).
+size_t g_table_mem_bytes = 0;
+
+size_t parseMemSize(const std::string& s) {
+  char* end = nullptr;
+  const double num = std::strtod(s.c_str(), &end);
+  if (end == s.c_str() || num < 0) return 0;
+  double mult = 1.0;
+  switch (std::toupper(static_cast<unsigned char>(*end))) {
+    case 'K': mult = 1024.0; break;
+    case 'M': mult = 1024.0 * 1024; break;
+    case 'G': mult = 1024.0 * 1024 * 1024; break;
+    default: break;
+  }
+  return static_cast<size_t>(num * mult);
+}
+
+size_t tableMemBudget() {
+  if (g_table_mem_bytes > 0) return g_table_mem_bytes;
+  if (const char* e = std::getenv("SVABA_TABLE_MEM")) {
+    const size_t v = parseMemSize(e);
+    if (v > 0) return v;
+  }
+  const long long kb = svabaUtils::memInfoKb("MemAvailable");
+  if (kb <= 0) return size_t(2) << 30;
+  return std::max<size_t>(size_t(256) << 20, static_cast<size_t>(kb) * 1024 * 2 / 5);
+}
+
+std::string memSizeStr(size_t bytes) {
+  std::ostringstream o;
+  if (bytes >= (size_t(1) << 30)) o << std::fixed << std::setprecision(1) << bytes / double(size_t(1) << 30) << " GB";
+  else                            o << bytes / (1024 * 1024) << " MB";
+  return o.str();
+}
+
+template <class Key, class Less>
+class TableSorter {
+ public:
+  TableSorter(std::string tmp_prefix, size_t budget, Less less)
+      : prefix_(std::move(tmp_prefix)), budget_(std::max<size_t>(budget, 64 << 10)),
+        block_size_(std::min<size_t>(size_t(32) << 20, std::max<size_t>(budget_ / 8, 4 << 10))),
+        less_(less) {}
+  ~TableSorter() { removeRuns(); }
+  TableSorter(const TableSorter&) = delete;
+  TableSorter& operator=(const TableSorter&) = delete;
+
+  void add(const Key& key, std::string_view line) {
+    if (bytes_ + line.size() + sizeof(Item) > budget_ && !items_.empty()) spill();
+    char* dst = alloc(line.size());
+    if (!line.empty()) std::memcpy(dst, line.data(), line.size());
+    if (items_.size() == items_.capacity()) {
+      // double, but never let the item array alone outgrow the budget
+      const size_t max_items = std::max<size_t>(budget_ / sizeof(Item), 16);
+      size_t cap = items_.capacity() ? items_.capacity() * 2 : 256;
+      cap = std::max(std::min(cap, max_items), items_.capacity() + 16);
+      bytes_ += (cap - items_.capacity()) * sizeof(Item);
+      items_.reserve(cap);
+    }
+    items_.push_back({key, dst, static_cast<uint32_t>(line.size())});
+    ++n_;
+  }
+
+  size_t size() const { return n_; }
+  size_t runs() const { return runs_.size(); }
+
+  // Visit every row in sorted order: fn(const Key&, std::string_view line).
+  // Call once; the rows are released as it goes.
+  template <class F>
+  void drain(F&& fn) {
+    if (runs_.empty()) {
+      sortItems();
+      for (const auto& it : items_) fn(it.key, std::string_view(it.ptr, it.len));
+      release();
+      return;
+    }
+    if (!items_.empty()) spill();
+    release();
+
+    struct Cursor {
+      gzFile f = nullptr;
+      Key key{};
+      std::string line;
+      bool next() {
+        uint32_t len = 0;
+        const int got = gzread(f, &key, sizeof(Key));
+        if (got == 0) return false;
+        if (got != static_cast<int>(sizeof(Key)) ||
+            gzread(f, &len, sizeof(len)) != static_cast<int>(sizeof(len)))
+          throw std::runtime_error("table sort: truncated run file");
+        line.resize(len);
+        if (len && gzread(f, line.data(), len) != static_cast<int>(len))
+          throw std::runtime_error("table sort: truncated run file");
+        return true;
+      }
+    };
+    std::vector<Cursor> cur(runs_.size());
+    struct Closer {
+      std::vector<Cursor>& c;
+      ~Closer() { for (auto& x : c) if (x.f) gzclose(x.f); }
+    } closer{cur};
+    // min-heap of run indices by current row
+    auto after = [&](size_t a, size_t b) {
+      return less_(cur[b].key, cur[b].line, cur[a].key, cur[a].line);
+    };
+    std::vector<size_t> heap;
+    for (size_t i = 0; i < runs_.size(); ++i) {
+      cur[i].f = gzopen(runs_[i].c_str(), "rb");
+      if (!cur[i].f) throw std::runtime_error("table sort: cannot reopen " + runs_[i]);
+      gzbuffer(cur[i].f, 256 * 1024);
+      if (cur[i].next()) heap.push_back(i);
+    }
+    std::make_heap(heap.begin(), heap.end(), after);
+    while (!heap.empty()) {
+      std::pop_heap(heap.begin(), heap.end(), after);
+      const size_t i = heap.back();
+      fn(cur[i].key, std::string_view(cur[i].line));
+      if (cur[i].next()) std::push_heap(heap.begin(), heap.end(), after);
+      else heap.pop_back();
+    }
+    for (auto& x : cur) if (x.f) { gzclose(x.f); x.f = nullptr; }
+    removeRuns();
+  }
+
+ private:
+  struct Item { Key key; const char* ptr; uint32_t len; };
+
+  char* alloc(size_t n) {
+    if (n == 0) return nullptr;
+    if (n > block_size_) {                      // oversize line: its own block
+      big_blocks_.emplace_back(new char[n]);
+      bytes_ += n;
+      return big_blocks_.back().get();
+    }
+    if (!active_ || block_used_ + n > block_size_) {
+      blocks_.emplace_back(new char[block_size_]);
+      active_ = blocks_.back().get();
+      block_used_ = 0;
+      bytes_ += block_size_;
+    }
+    char* p = active_ + block_used_;
+    block_used_ += n;
+    return p;
+  }
+
+  void sortItems() {
+    std::sort(items_.begin(), items_.end(), [&](const Item& a, const Item& b) {
+      return less_(a.key, std::string_view(a.ptr, a.len), b.key, std::string_view(b.ptr, b.len));
+    });
+  }
+
+  void spill() {
+    if (runs_.size() >= 1000)
+      throw std::runtime_error("table sort: more than 1000 temp runs; raise --table-mem");
+    sortItems();
+    const std::string path = prefix_ + ".run" + std::to_string(runs_.size()) + ".tmp.gz";
+    gzFile f = gzopen(path.c_str(), "wb1");
+    if (!f) throw std::runtime_error("table sort: cannot write " + path);
+    runs_.push_back(path);
+    gzbuffer(f, 256 * 1024);
+    bool ok = true;
+    for (const auto& it : items_) {
+      ok = ok && gzwrite(f, &it.key, sizeof(Key)) == static_cast<int>(sizeof(Key));
+      ok = ok && gzwrite(f, &it.len, sizeof(it.len)) == static_cast<int>(sizeof(it.len));
+      if (it.len) ok = ok && gzwrite(f, it.ptr, it.len) == static_cast<int>(it.len);
+    }
+    if (gzclose(f) != Z_OK || !ok)
+      throw std::runtime_error("table sort: write failed (disk full?): " + path);
+    release();
+  }
+
+  void release() {
+    std::vector<Item>().swap(items_);
+    blocks_.clear();
+    big_blocks_.clear();
+    active_ = nullptr;
+    block_used_ = 0;
+    bytes_ = 0;
+  }
+
+  void removeRuns() {
+    for (const auto& r : runs_) std::remove(r.c_str());
+    runs_.clear();
+  }
+
+  std::string prefix_;
+  size_t budget_, block_size_;
+  Less less_;
+  std::vector<Item> items_;
+  std::vector<std::unique_ptr<char[]>> blocks_, big_blocks_;
+  char* active_ = nullptr;
+  size_t block_used_ = 0, bytes_ = 0, n_ = 0;
+  std::vector<std::string> runs_;
+};
+
+// Reads lines of a gzip or plain text file (no trailing newline / CR).
+class LineReader {
+ public:
+  explicit LineReader(const std::string& path) : buf_(1 << 16) {
+    gz_ = gzopen(path.c_str(), "rb");       // zlib reads plain files too
+    if (!gz_) throw std::runtime_error("cannot open " + path);
+    gzbuffer(gz_, 256 * 1024);
+  }
+  ~LineReader() { if (gz_) gzclose(gz_); }
+  bool next(std::string& out) {
+    out.clear();
+    while (gzgets(gz_, buf_.data(), static_cast<int>(buf_.size()))) {
+      out.append(buf_.data());
+      if (!out.empty() && out.back() == '\n') {
+        out.pop_back();
+        if (!out.empty() && out.back() == '\r') out.pop_back();
+        return true;
+      }
+    }
+    return !out.empty();
+  }
+ private:
+  gzFile gz_ = nullptr;
+  std::vector<char> buf_;
+};
+
+void gzPutLine(gzFile f, std::string_view line, const std::string& what) {
+  if ((!line.empty() &&
+       gzwrite(f, line.data(), static_cast<unsigned>(line.size())) != static_cast<int>(line.size())) ||
+      gzwrite(f, "\n", 1) != 1)
+    throw std::runtime_error(what + ": write failed (disk full?)");
+}
+
+// bps sort key: chr1(V asc), pos1, strand1, chr2(V asc), pos2, strand2,
+// maxlod(desc), then the raw line bytes.
+struct BpsKey {
+  int32_t chr1_key;    // chrSortKey(chr1)
+  int32_t pos1;
+  int32_t chr2_key;
+  int32_t pos2;
+  float   maxlod;
+  char    strand1;
+  char    strand2;
+};
+
+BpsKey makeBpsKey(std::string_view line) {
+  const char* d = line.data();
+  const uint32_t n = static_cast<uint32_t>(line.size());
+  BpsKey k{};
+  k.chr1_key = chrSortKey(getField(d, n, kBpsCol_Chr1));
+  k.pos1     = parseInt(getField(d, n, kBpsCol_Pos1));
+  const auto s1 = getField(d, n, kBpsCol_Strand1);
+  k.strand1  = s1.empty() ? '+' : s1[0];
+  k.chr2_key = chrSortKey(getField(d, n, kBpsCol_Chr2));
+  k.pos2     = parseInt(getField(d, n, kBpsCol_Pos2));
+  const auto s2 = getField(d, n, kBpsCol_Strand2);
+  k.strand2  = s2.empty() ? '+' : s2[0];
+  k.maxlod   = parseFloat(getField(d, n, kBpsCol_Maxlod));
+  return k;
+}
+
+struct BpsLess {
+  bool operator()(const BpsKey& a, std::string_view la,
+                  const BpsKey& b, std::string_view lb) const {
+    if (a.chr1_key != b.chr1_key) return a.chr1_key < b.chr1_key;
+    // Unknown chromosomes all share key 1000: order them by name.
+    if (a.chr1_key >= 1000) {
+      const auto na = getField(la.data(), static_cast<uint32_t>(la.size()), kBpsCol_Chr1);
+      const auto nb = getField(lb.data(), static_cast<uint32_t>(lb.size()), kBpsCol_Chr1);
+      if (na != nb) return na < nb;
+    }
+    if (a.pos1 != b.pos1) return a.pos1 < b.pos1;
+    if (a.strand1 != b.strand1) return a.strand1 < b.strand1;
+    if (a.chr2_key != b.chr2_key) return a.chr2_key < b.chr2_key;
+    if (a.chr2_key >= 1000) {
+      const auto na = getField(la.data(), static_cast<uint32_t>(la.size()), kBpsCol_Chr2);
+      const auto nb = getField(lb.data(), static_cast<uint32_t>(lb.size()), kBpsCol_Chr2);
+      if (na != nb) return na < nb;
+    }
+    if (a.pos2 != b.pos2) return a.pos2 < b.pos2;
+    if (a.strand2 != b.strand2) return a.strand2 < b.strand2;
+    // maxlod descending (so highest comes first within same breakpoint pair).
+    if (a.maxlod != b.maxlod) return a.maxlod > b.maxlod;
+    // Final total-order tie-break on the raw line bytes: equal-key rows arrive
+    // in worker-thread-emission order (nondeterministic at -p>1), and the
+    // run-file merge needs a total order to reproduce the in-memory result.
+    const size_t m = std::min(la.size(), lb.size());
+    const int c = m ? std::memcmp(la.data(), lb.data(), m) : 0;
+    if (c != 0) return c < 0;
+    return la.size() < lb.size();
+  }
+};
+
+// One row's entry in the winner selection: the breakpoint pair, canonical
+// (lesser breakend first) so that reciprocal A/B and B/A rows share a key,
+// and what decides the winner. `ordinal` is the row's rank in sorted order.
+struct BpsPairRec {
+  int32_t  chr_a_key, pos_a, chr_b_key, pos_b;
+  char     strand_a, strand_b;
+  bool     pass;
+  float    maxlod, somlod;
+  uint64_t ordinal;
+};
+
+// By pair, then best row first: PASS, higher maxlod, lower somlod, earlier
+// in sorted order.
+struct BpsPairLess {
+  static bool samePair(const BpsPairRec& a, const BpsPairRec& b) {
+    return a.chr_a_key == b.chr_a_key && a.pos_a == b.pos_a && a.strand_a == b.strand_a &&
+           a.chr_b_key == b.chr_b_key && a.pos_b == b.pos_b && a.strand_b == b.strand_b;
+  }
+  bool operator()(const BpsPairRec& a, std::string_view,
+                  const BpsPairRec& b, std::string_view) const {
+    if (a.chr_a_key != b.chr_a_key) return a.chr_a_key < b.chr_a_key;
+    if (a.pos_a != b.pos_a) return a.pos_a < b.pos_a;
+    if (a.strand_a != b.strand_a) return a.strand_a < b.strand_a;
+    if (a.chr_b_key != b.chr_b_key) return a.chr_b_key < b.chr_b_key;
+    if (a.pos_b != b.pos_b) return a.pos_b < b.pos_b;
+    if (a.strand_b != b.strand_b) return a.strand_b < b.strand_b;
+    if (a.pass != b.pass) return a.pass;
+    if (a.maxlod != b.maxlod) return a.maxlod > b.maxlod;
+    if (a.somlod != b.somlod) return a.somlod < b.somlod;
+    return a.ordinal < b.ordinal;
+  }
+};
+
 // Main bps sort/dedup/filter. Returns number of data lines processed.
 // Writes up to 4 output files:
 //   ${id}.bps.sorted.txt.gz
@@ -715,7 +1017,16 @@ float parseFloat(std::string_view sv) {
 //   ${id}.bps.sorted.dedup.pass.somatic.txt.gz
 // Populates pass_cnames / som_cnames with cnames of PASS / PASS+somatic
 // winners (for downstream r2c filtering).
+//
+// Memory is bounded by the table budget (tableMemBudget), not the table:
+//   1. rows -> TableSorter (spills sorted runs to temp files past the budget)
+//   2. merged rows -> .bps.sorted.txt.gz; one BpsPairRec per row -> a second
+//      TableSorter
+//   3. pair records, sorted: the first of each pair is its winner -> one bit
+//      per row
+//   4. .bps.sorted.txt.gz is read back; winners -> dedup / pass / somatic
 size_t sortDedupFilterBps(const std::string& id, int verbose, double sv_maxlod,
+                          double indel_maxlod,
                           std::unordered_set<std::string>& pass_cnames,
                           std::unordered_set<std::string>& som_cnames) {
   // Find the input: try .bps.txt.gz first, then .bps.txt
@@ -723,328 +1034,201 @@ size_t sortDedupFilterBps(const std::string& id, int verbose, double sv_maxlod,
   const std::string txt_path = id + ".bps.txt";
 
   std::string in_path;
-  bool is_gzipped = false;
-  if (fileExists(gz_path))       { in_path = gz_path;  is_gzipped = true; }
-  else if (fileExists(txt_path)) { in_path = txt_path; is_gzipped = false; }
+  if (fileExists(gz_path))       in_path = gz_path;
+  else if (fileExists(txt_path)) in_path = txt_path;
   else {
     if (verbose >= 1)
       logLine("[bps] skipping: neither ", gz_path, " nor ", txt_path, " found");
     return 0;
   }
 
-  logLine("[bps] sort + dedup + filter: ", in_path);
+  const size_t budget = tableMemBudget();
+  logLine("[bps] sort + dedup + filter: ", in_path, " (memory budget ", memSizeStr(budget), ")");
   const auto t0 = std::chrono::steady_clock::now();
 
-  // --- Step 1: decompress into slab + build index --------------------------
-  // Read the file line by line. We use gzFile (from zlib/htslib) for .gz,
-  // or plain ifstream for .txt.
-  std::vector<char> slab;
-  std::vector<BpsSortEntry> index;
-  std::string header_line;
-
-  // Reserve a rough estimate. Typical bps: 200k lines × 500 bytes = 100 MB.
-  slab.reserve(64 * 1024 * 1024);  // 64 MB initial
-  index.reserve(200000);
-
-  // Use zlib's gzFile for reading (available via htslib linkage).
-  gzFile gz = nullptr;
-  if (is_gzipped) {
-    gz = gzopen(in_path.c_str(), "rb");
-    if (!gz) throw std::runtime_error("bps: cannot gzopen " + in_path);
-    // Set a large internal buffer for better decompression throughput.
-    gzbuffer(gz, 256 * 1024);
-  }
-  std::ifstream plain_in;
-  if (!is_gzipped) {
-    plain_in.open(in_path, std::ios::binary);
-    if (!plain_in) throw std::runtime_error("bps: cannot open " + in_path);
-  }
-
-  // Line reading buffer.
-  std::vector<char> linebuf(8192);
-  size_t n_lines = 0;
-
-  auto readLine = [&](std::string& out) -> bool {
-    out.clear();
-    if (is_gzipped) {
-      while (true) {
-        if (!gzgets(gz, linebuf.data(), static_cast<int>(linebuf.size())))
-          return !out.empty();
-        out.append(linebuf.data());
-        if (!out.empty() && out.back() == '\n') { out.pop_back(); return true; }
-        // Line longer than buffer — keep reading.
-      }
-    } else {
-      if (!std::getline(plain_in, out)) return false;
-      // Strip trailing \r if present (Windows line endings).
-      if (!out.empty() && out.back() == '\r') out.pop_back();
-      return true;
-    }
-  };
-
-  std::string line;
-  while (readLine(line)) {
-    // Header line (starts with #) — save and skip.
-    if (n_lines == 0 && !line.empty() && line[0] == '#') {
-      header_line = line;
-      continue;
-    }
-    ++n_lines;
-
-    // Append line to slab.
-    uint64_t offset = slab.size();
-    uint32_t length = static_cast<uint32_t>(line.size());
-    slab.insert(slab.end(), line.begin(), line.end());
-
-    // Parse sort key fields from the slab (points into slab are stable because
-    // we reserved upfront — but actually vector can realloc. We'll fix views
-    // after loading is done. For now store offset/length and parse at the end.)
-    // Actually: parse from `line` directly for key extraction, then store
-    // offset/length. The string_view fields (chr names) will be fixed up
-    // to point into the slab after all lines are loaded.
-    BpsSortEntry entry{};
-    entry.offset = offset;
-    entry.length = length;
-
-    // Parse fields from `line` (still alive).
-    auto f_chr1   = getField(line.data(), length, kBpsCol_Chr1);
-    auto f_pos1   = getField(line.data(), length, kBpsCol_Pos1);
-    auto f_strand1= getField(line.data(), length, kBpsCol_Strand1);
-    auto f_chr2   = getField(line.data(), length, kBpsCol_Chr2);
-    auto f_pos2   = getField(line.data(), length, kBpsCol_Pos2);
-    auto f_strand2= getField(line.data(), length, kBpsCol_Strand2);
-    auto f_maxlod = getField(line.data(), length, kBpsCol_Maxlod);
-    auto f_somlod = getField(line.data(), length, kBpsCol_Somlod);
-    auto f_conf   = getField(line.data(), length, kBpsCol_Conf);
-
-    entry.chr1_key = chrSortKey(f_chr1);
-    entry.pos1     = parseInt(f_pos1);
-    entry.strand1  = f_strand1.empty() ? '+' : f_strand1[0];
-    entry.chr2_key = chrSortKey(f_chr2);
-    entry.pos2     = parseInt(f_pos2);
-    entry.strand2  = f_strand2.empty() ? '+' : f_strand2[0];
-    entry.maxlod   = parseFloat(f_maxlod);
-    entry.somlod   = parseFloat(f_somlod);
-    entry.pass     = (f_conf == "PASS");
-    // chr_name views will be set after slab is finalized (no more reallocs).
-    entry.chr1_name = {};
-    entry.chr2_name = {};
-
-    index.push_back(entry);
-  }
-
-  if (gz) gzclose(gz);
-
-  // Fix up string_view fields to point into the finalized slab.
-  for (auto& e : index) {
-    const char* base = slab.data() + e.offset;
-    e.chr1_name = getField(base, e.length, kBpsCol_Chr1);
-    e.chr2_name = getField(base, e.length, kBpsCol_Chr2);
-  }
-
-  if (verbose >= 1)
-    logLine("[bps] loaded ", n_lines, " data lines (",
-            slab.size() / (1024 * 1024), " MB slab, ",
-            index.size() * sizeof(BpsSortEntry) / (1024 * 1024), " MB index)");
-
-  // --- Step 2: sort --------------------------------------------------------
-  {
-    const auto ts = std::chrono::steady_clock::now();
-    std::sort(index.begin(), index.end(), BpsSortCmp{slab.data()});
-    const double sort_sec = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - ts).count();
-    if (verbose >= 1)
-      logLine("[bps] sorted in ", std::fixed, std::setprecision(2), sort_sec, "s");
-  }
-
-  // --- Step 3: write outputs (sorted, dedup, pass, somatic) ----------------
   const std::string out_sorted  = id + ".bps.sorted.txt.gz";
   const std::string out_dedup   = id + ".bps.sorted.dedup.txt.gz";
   const std::string out_pass    = id + ".bps.sorted.dedup.pass.txt.gz";
   const std::string out_som     = id + ".bps.sorted.dedup.pass.somatic.txt.gz";
 
-  gzFile gz_sorted = gzopen(out_sorted.c_str(), "wb");
-  gzFile gz_dedup  = gzopen(out_dedup.c_str(),  "wb");
-  gzFile gz_pass   = gzopen(out_pass.c_str(),   "wb");
-  gzFile gz_som    = gzopen(out_som.c_str(),    "wb");
-
-  if (!gz_sorted || !gz_dedup || !gz_pass || !gz_som)
-    throw std::runtime_error("bps: cannot open one or more output gz files");
-
-  // Write header to all outputs.
-  auto writeHeader = [&](gzFile f) {
-    if (!header_line.empty()) {
-      gzwrite(f, header_line.data(), static_cast<unsigned>(header_line.size()));
-      gzwrite(f, "\n", 1);
+  // --- Step 1: read, sort (in memory or as runs on disk) -------------------
+  std::string header_line;
+  size_t n_lines = 0;
+  TableSorter<BpsKey, BpsLess> sorter(id + ".postprocess.bps", budget, BpsLess{});
+  {
+    LineReader in(in_path);
+    std::string line;
+    while (in.next(line)) {
+      // Header line (starts with #) — save and skip.
+      if (n_lines == 0 && !line.empty() && line[0] == '#') {
+        header_line = line;
+        continue;
+      }
+      ++n_lines;
+      if ((n_lines & 0xFFFF) == 0)
+        svabaUtils::requireMemHeadroom("svaba postprocess (bps sort)", n_lines);
+      sorter.add(makeBpsKey(line), line);
     }
-  };
-  writeHeader(gz_sorted);
-  writeHeader(gz_dedup);
-  writeHeader(gz_pass);
-  writeHeader(gz_som);
+  }
+  if (verbose >= 1) {
+    if (sorter.runs() == 0)
+      logLine("[bps] loaded ", n_lines, " data lines; sorting in memory");
+    else
+      logLine("[bps] loaded ", n_lines, " data lines; over the memory budget, sorting via ",
+              sorter.runs() + 1, " temp runs (", id, ".postprocess.bps.run*.tmp.gz)");
+  }
 
-  // Dedup: keep one representative per breakpoint PAIR, canonicalized so
+  // --- Step 2: sorted output + one pair record per row ---------------------
+  // Dedup keeps one representative per breakpoint PAIR, canonicalized so
   // that AB == BA. An SV at chr1:100+ ↔ chr5:900- can be emitted from two
   // overlapping assembly windows with the breakends in either order:
   //   row A: chr1 100 + chr5 900 -
   //   row B: chr5 900 - chr1 100 +
-  // The old shell-script dedup used adjacent-comparison on the raw key and
-  // missed this. We canonicalize: always put the "lesser" breakend first
-  // (compare chr_key, then pos, then strand), then pick ONE representative:
+  // (not adjacent in sorted order). The representative is:
   //   1. a PASS row beats any non-PASS row;
   //   2. then the higher maxlod (the window that saw the most evidence);
-  //   3. then the lower somlod (conservative tie-break on somatic status).
+  //   3. then the lower somlod (conservative tie-break on somatic status);
+  //   4. then the row that sorts first.
   // This used to be "lowest somlod wins" regardless of confidence, which let
   // a filtered duplicate (BLACKLIST/LOWMAPQ/... from a neighbouring window,
   // or an NA somlod, which parses to -1e30) displace the PASS somatic copy of
   // the same junction — dropping true calls from the dedup/pass outputs.
-  //
-  // Two-pass approach:
-  //   Pass 1: for each canonical pair, find the index of the winner (rule
-  //           above) and store it in a set.
-  //   Pass 2: walk sorted index, write all rows to sorted output; write
-  //           only winners to dedup/pass/somatic outputs.
-
-  struct CanonicalKey {
-    int32_t chr_a_key, pos_a, chr_b_key, pos_b;
-    char strand_a, strand_b;
-
-    bool operator==(const CanonicalKey& o) const {
-      return chr_a_key == o.chr_a_key && pos_a == o.pos_a &&
-             strand_a == o.strand_a &&
-             chr_b_key == o.chr_b_key && pos_b == o.pos_b &&
-             strand_b == o.strand_b;
-    }
+  auto writeHeader = [&](gzFile f, const std::string& what) {
+    if (!header_line.empty()) gzPutLine(f, header_line, what);
   };
 
-  struct CanonicalKeyHash {
-    size_t operator()(const CanonicalKey& k) const {
-      size_t h = std::hash<int32_t>{}(k.chr_a_key);
-      h ^= std::hash<int32_t>{}(k.pos_a) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      h ^= std::hash<int32_t>{}(k.chr_b_key) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      h ^= std::hash<int32_t>{}(k.pos_b) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      h ^= std::hash<char>{}(k.strand_a) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      h ^= std::hash<char>{}(k.strand_b) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      return h;
-    }
-  };
-
-  // Canonicalize: put the "lesser" breakend as A.
-  auto makeCanonical = [](const BpsSortEntry& e) -> CanonicalKey {
-    bool swap = false;
-    if (e.chr1_key != e.chr2_key)
-      swap = e.chr1_key > e.chr2_key;
-    else if (e.pos1 != e.pos2)
-      swap = e.pos1 > e.pos2;
-    else
-      swap = e.strand1 > e.strand2;
-
-    if (!swap)
-      return {e.chr1_key, e.pos1, e.chr2_key, e.pos2, e.strand1, e.strand2};
-    else
-      return {e.chr2_key, e.pos2, e.chr1_key, e.pos1, e.strand2, e.strand1};
-  };
-
-  // --- Pass 1: select winners (PASS > maxlod > -somlod per pair) -----------
-  // Map canonical key → index into `index` vector of the best row.
-  std::unordered_map<CanonicalKey, size_t, CanonicalKeyHash> winners;
-  winners.reserve(index.size() / 2);
-
-  for (size_t i = 0; i < index.size(); ++i) {
-    CanonicalKey ckey = makeCanonical(index[i]);
-    auto [it, inserted] = winners.try_emplace(ckey, i);
-    if (!inserted) {
-      // Already have a candidate — replace it if the challenger ranks
-      // higher: PASS first, then higher maxlod, then lower somlod.
-      const auto& cur_best = index[it->second];
-      const auto& challenger = index[i];
-      bool better;
-      if (challenger.pass != cur_best.pass)
-        better = challenger.pass;
-      else if (challenger.maxlod != cur_best.maxlod)
-        better = challenger.maxlod > cur_best.maxlod;
-      else
-        better = challenger.somlod < cur_best.somlod;
-      if (better)
-        it->second = i;
-    }
+  TableSorter<BpsPairRec, BpsPairLess> pairs(id + ".postprocess.bpspair", budget, BpsPairLess{});
+  {
+    gzFile gz_sorted = gzopen(out_sorted.c_str(), "wb");
+    if (!gz_sorted) throw std::runtime_error("bps: cannot open " + out_sorted);
+    struct Guard { gzFile& f; ~Guard() { if (f) gzclose(f); } } guard{gz_sorted};
+    writeHeader(gz_sorted, out_sorted);
+    uint64_t ordinal = 0;
+    sorter.drain([&](const BpsKey& k, std::string_view line) {
+      gzPutLine(gz_sorted, line, out_sorted);
+      const char* d = line.data();
+      const uint32_t n = static_cast<uint32_t>(line.size());
+      bool swap;
+      if (k.chr1_key != k.chr2_key) swap = k.chr1_key > k.chr2_key;
+      else if (k.pos1 != k.pos2)    swap = k.pos1 > k.pos2;
+      else                          swap = k.strand1 > k.strand2;
+      BpsPairRec r{};
+      if (!swap) { r.chr_a_key = k.chr1_key; r.pos_a = k.pos1; r.strand_a = k.strand1;
+                   r.chr_b_key = k.chr2_key; r.pos_b = k.pos2; r.strand_b = k.strand2; }
+      else       { r.chr_a_key = k.chr2_key; r.pos_a = k.pos2; r.strand_a = k.strand2;
+                   r.chr_b_key = k.chr1_key; r.pos_b = k.pos1; r.strand_b = k.strand1; }
+      r.pass    = (getField(d, n, kBpsCol_Conf) == "PASS");
+      r.maxlod  = k.maxlod;
+      r.somlod  = parseFloat(getField(d, n, kBpsCol_Somlod));
+      r.ordinal = ordinal++;
+      pairs.add(r, std::string_view());
+    });
+    const int rc = gzclose(gz_sorted);
+    gz_sorted = nullptr;
+    if (rc != Z_OK) throw std::runtime_error("bps: write failed (disk full?): " + out_sorted);
   }
 
-  // Build a fast lookup: is index[i] a winner?
-  std::vector<bool> is_winner(index.size(), false);
-  for (const auto& [key, idx] : winners)
-    is_winner[idx] = true;
-
+  // --- Step 3: winners ------------------------------------------------------
+  std::vector<bool> is_winner(n_lines, false);
+  size_t n_pairs = 0;
+  {
+    BpsPairRec prev{};
+    bool have_prev = false;
+    pairs.drain([&](const BpsPairRec& r, std::string_view) {
+      if (!have_prev || !BpsPairLess::samePair(prev, r)) {
+        is_winner[r.ordinal] = true;
+        ++n_pairs;
+      }
+      prev = r;
+      have_prev = true;
+    });
+  }
   if (verbose >= 1)
-    logLine("[bps] dedup: ", index.size(), " rows -> ", winners.size(),
+    logLine("[bps] dedup: ", n_lines, " rows -> ", n_pairs,
             " unique canonical pairs (PASS > maxlod > -somlod selection)");
 
-  // --- Pass 2: write outputs -----------------------------------------------
-  size_t n_sorted = 0, n_dedup = 0, n_pass = 0, n_som = 0, n_sv_lowlod = 0;
+  // --- Step 4: dedup / pass / somatic from the sorted file -----------------
+  gzFile gz_dedup = gzopen(out_dedup.c_str(), "wb");
+  gzFile gz_pass  = gzopen(out_pass.c_str(),  "wb");
+  gzFile gz_som   = gzopen(out_som.c_str(),   "wb");
+  struct Guard3 {
+    gzFile &a, &b, &c;
+    ~Guard3() { if (a) gzclose(a); if (b) gzclose(b); if (c) gzclose(c); }
+  } guard3{gz_dedup, gz_pass, gz_som};
+  if (!gz_dedup || !gz_pass || !gz_som)
+    throw std::runtime_error("bps: cannot open one or more output gz files");
+  writeHeader(gz_dedup, out_dedup);
+  writeHeader(gz_pass, out_pass);
+  writeHeader(gz_som, out_som);
 
-  for (size_t i = 0; i < index.size(); ++i) {
-    const auto& e = index[i];
-    const char* line_ptr = slab.data() + e.offset;
-    uint32_t line_len = e.length;
+  size_t n_sorted = 0, n_dedup = 0, n_pass = 0, n_som = 0, n_sv_lowlod = 0, n_indel_lowlod = 0;
+  {
+    LineReader in(out_sorted);
+    std::string line;
+    bool first = true;
+    while (in.next(line)) {
+      if (first) {
+        first = false;
+        if (!header_line.empty()) continue;   // the header written above
+      }
+      const size_t i = n_sorted++;
+      if (i >= is_winner.size())
+        throw std::runtime_error("bps: " + out_sorted + " changed while it was being read");
+      if (!is_winner[i]) continue;
 
-    // Write to sorted output (all rows, no dedup).
-    gzwrite(gz_sorted, line_ptr, static_cast<unsigned>(line_len));
-    gzwrite(gz_sorted, "\n", 1);
-    ++n_sorted;
+      const char* line_ptr = line.data();
+      const uint32_t line_len = static_cast<uint32_t>(line.size());
 
-    // Only winners go to dedup/pass/somatic.
-    if (!is_winner[i])
-      continue;
+      gzPutLine(gz_dedup, line, out_dedup);
+      ++n_dedup;
 
-    // Write to dedup output.
-    gzwrite(gz_dedup, line_ptr, static_cast<unsigned>(line_len));
-    gzwrite(gz_dedup, "\n", 1);
-    ++n_dedup;
+      if (getField(line_ptr, line_len, kBpsCol_Conf) != "PASS")
+        continue;
 
-    // Check PASS.
-    auto conf = getField(line_ptr, line_len, kBpsCol_Conf);
-    if (conf != "PASS")
-      continue;
+      // SV maxlod floor for the final call set (see Opts::sv_maxlod). NA
+      // maxlod parses to -1e30, so it falls below any cutoff.
+      // The same floor for indels, with its own cutoff (indel_maxlod).
+      {
+        const double ml = parseFloat(getField(line_ptr, line_len, kBpsCol_Maxlod));
+        const bool is_indel = getField(line_ptr, line_len, kBpsCol_Type) == "INDEL";
+        if (!is_indel && ml < sv_maxlod) { ++n_sv_lowlod; continue; }
+        if (is_indel && ml < indel_maxlod) { ++n_indel_lowlod; continue; }
+      }
 
-    // SV maxlod floor for the final call set (see Opts::sv_maxlod). NA
-    // maxlod parsed to -1e30 above, so it falls below any cutoff.
-    if (e.maxlod < sv_maxlod &&
-        getField(line_ptr, line_len, kBpsCol_Type) != "INDEL") {
-      ++n_sv_lowlod;
-      continue;
-    }
+      gzPutLine(gz_pass, line, out_pass);
+      ++n_pass;
 
-    gzwrite(gz_pass, line_ptr, static_cast<unsigned>(line_len));
-    gzwrite(gz_pass, "\n", 1);
-    ++n_pass;
-
-    // Collect cname for r2c filtering.
-    auto cname = getField(line_ptr, line_len, kBpsCol_Cname);
-    if (!cname.empty())
-      pass_cnames.emplace(cname);
-
-    // Check somatic.
-    auto somatic = getField(line_ptr, line_len, kBpsCol_Somatic);
-    if (somatic == "1") {
-      gzwrite(gz_som, line_ptr, static_cast<unsigned>(line_len));
-      gzwrite(gz_som, "\n", 1);
-      ++n_som;
+      // Collect cname for r2c filtering.
+      auto cname = getField(line_ptr, line_len, kBpsCol_Cname);
       if (!cname.empty())
-        som_cnames.emplace(cname);
+        pass_cnames.emplace(cname);
+
+      if (getField(line_ptr, line_len, kBpsCol_Somatic) == "1") {
+        gzPutLine(gz_som, line, out_som);
+        ++n_som;
+        if (!cname.empty())
+          som_cnames.emplace(cname);
+      }
     }
   }
-
-  gzclose(gz_sorted);
-  gzclose(gz_dedup);
-  gzclose(gz_pass);
-  gzclose(gz_som);
+  if (n_sorted != n_lines)
+    throw std::runtime_error("bps: " + out_sorted + " has " + std::to_string(n_sorted) +
+                             " rows, expected " + std::to_string(n_lines));
+  {
+    const int r1 = gzclose(gz_dedup); gz_dedup = nullptr;
+    const int r2 = gzclose(gz_pass);  gz_pass  = nullptr;
+    const int r3 = gzclose(gz_som);   gz_som   = nullptr;
+    if (r1 != Z_OK || r2 != Z_OK || r3 != Z_OK)
+      throw std::runtime_error("bps: write failed (disk full?) on a dedup/pass/somatic file");
+  }
 
   const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   logLine("[bps] done in ", std::fixed, std::setprecision(1), elapsed, "s: ",
           n_sorted, " sorted, ", n_dedup, " dedup, ",
           n_pass, " pass, ", n_som, " somatic (", n_sv_lowlod,
-          " PASS SVs held out of pass files by --sv-maxlod ", sv_maxlod, ")");
+          " PASS SVs held out of pass files by --sv-maxlod ", sv_maxlod, ", ",
+          n_indel_lowlod, " PASS indels by --indel-maxlod ", indel_maxlod, ")");
 
   return n_lines;
 }
@@ -1059,6 +1243,33 @@ size_t sortDedupFilterBps(const std::string& id, int verbose, double sv_maxlod,
 // joins to one row. Idempotent: a deduplicated, sorted file maps to itself.
 // Columns (DiscordantCluster::header): 0 chr1 1 pos1 2 strand1 3 chr2 4 pos2
 // 5 strand2 6 tcount 7 ncount ... 13 id.
+//
+// Two memory-bounded sorts (TableSorter): by (id, reads desc, line) to pick
+// each id's row, then those rows by coordinate.
+struct DiscIdKey { uint32_t id_off, id_len; long reads; };
+struct DiscIdLess {
+  bool operator()(const DiscIdKey& a, std::string_view la,
+                  const DiscIdKey& b, std::string_view lb) const {
+    const std::string_view ia = la.substr(a.id_off, a.id_len), ib = lb.substr(b.id_off, b.id_len);
+    if (ia != ib) return ia < ib;
+    if (a.reads != b.reads) return a.reads > b.reads;
+    return la < lb;
+  }
+};
+struct DiscPosKey { int c1; long p1; int c2; long p2; char s1, s2; };
+struct DiscPosLess {
+  bool operator()(const DiscPosKey& a, std::string_view la,
+                  const DiscPosKey& b, std::string_view lb) const {
+    if (a.c1 != b.c1) return a.c1 < b.c1;
+    if (a.p1 != b.p1) return a.p1 < b.p1;
+    if (a.s1 != b.s1) return a.s1 < b.s1;
+    if (a.c2 != b.c2) return a.c2 < b.c2;
+    if (a.p2 != b.p2) return a.p2 < b.p2;
+    if (a.s2 != b.s2) return a.s2 < b.s2;
+    return la < lb;            // total order: unknown contigs share a key
+  }
+};
+
 size_t sortDedupDiscordant(const std::string& id, int verbose) {
   const std::string path = id + ".discordant.txt.gz";
   if (!fileExists(path)) {
@@ -1066,92 +1277,88 @@ size_t sortDedupDiscordant(const std::string& id, int verbose) {
     return 0;
   }
   const auto t0 = std::chrono::steady_clock::now();
-  gzFile in = gzopen(path.c_str(), "rb");
-  if (!in) throw std::runtime_error("discordant: cannot gzopen " + path);
-  gzbuffer(in, 256 * 1024);
+  // the two sorters hold rows at the same time while the first is drained
+  const size_t budget = tableMemBudget() / 2;
 
-  std::string header, line;
-  std::vector<char> buf(8192);
-  auto readLine = [&](std::string& out) -> bool {
-    out.clear();
-    while (gzgets(in, buf.data(), static_cast<int>(buf.size()))) {
-      out.append(buf.data());
-      if (!out.empty() && out.back() == '\n') { out.pop_back(); return true; }
-    }
-    return !out.empty();
+  auto split = [](std::string_view line, std::string_view* f, int want) {
+    size_t start = 0;
+    int nf = 0;
+    for (size_t i = 0; i <= line.size() && nf < want; ++i)
+      if (i == line.size() || line[i] == '\t') {
+        f[nf++] = line.substr(start, i - start);
+        start = i + 1;
+      }
+    return nf;
   };
 
-  struct Row { std::string line; long reads; };
-  std::unordered_map<std::string, Row> best;   // id -> chosen row
+  std::string header, line;
   size_t n_in = 0;
-  bool first = true;
-  while (readLine(line)) {
-    if (line.empty()) continue;
-    if (first) {
-      first = false;
-      if (line.rfind("chr1\tpos1\t", 0) == 0) { header = line; continue; }
+  TableSorter<DiscIdKey, DiscIdLess> by_id(id + ".postprocess.discid", budget, DiscIdLess{});
+  {
+    LineReader in(path);
+    bool first = true;
+    while (in.next(line)) {
+      if (line.empty()) continue;
+      if (first) {
+        first = false;
+        if (line.rfind("chr1\tpos1\t", 0) == 0) { header = line; continue; }
+      }
+      ++n_in;
+      if ((n_in & 0xFFFF) == 0)
+        svabaUtils::requireMemHeadroom("svaba postprocess (discordant table)", n_in);
+      std::string_view f[14];
+      if (split(line, f, 14) < 14) continue;   // malformed: drop
+      const long reads = std::atol(std::string(f[6]).c_str()) + std::atol(std::string(f[7]).c_str());
+      by_id.add({static_cast<uint32_t>(f[13].data() - line.data()),
+                 static_cast<uint32_t>(f[13].size()), reads}, line);
     }
-    ++n_in;
-    std::string_view f[14];
-    size_t start = 0;
-    int nf = 0;
-    for (size_t i = 0; i <= line.size() && nf < 14; ++i)
-      if (i == line.size() || line[i] == '\t') {
-        f[nf++] = std::string_view(line).substr(start, i - start);
-        start = i + 1;
-      }
-    if (nf < 14) continue;   // malformed: drop
-    const long reads = std::atol(std::string(f[6]).c_str()) + std::atol(std::string(f[7]).c_str());
-    auto [it, fresh] = best.try_emplace(std::string(f[13]), Row{line, reads});
-    if (!fresh && (reads > it->second.reads ||
-                   (reads == it->second.reads && line < it->second.line)))
-      it->second = Row{line, reads};
   }
-  gzclose(in);
+  const size_t id_runs = by_id.runs();
 
-  struct Key { int c1; long p1; char s1; int c2; long p2; char s2; const std::string* line; };
-  std::vector<Key> rows;
-  rows.reserve(best.size());
-  for (const auto& [_, r] : best) {
-    std::string_view f[6];
-    size_t start = 0;
-    int nf = 0;
-    for (size_t i = 0; i <= r.line.size() && nf < 6; ++i)
-      if (i == r.line.size() || r.line[i] == '\t') {
-        f[nf++] = std::string_view(r.line).substr(start, i - start);
-        start = i + 1;
-      }
-    rows.push_back({chrSortKey(f[0]), std::atol(std::string(f[1]).c_str()), f[2].empty() ? '.' : f[2][0],
-                    chrSortKey(f[3]), std::atol(std::string(f[4]).c_str()), f[5].empty() ? '.' : f[5][0],
-                    &r.line});
+  TableSorter<DiscPosKey, DiscPosLess> by_pos(id + ".postprocess.discpos", budget, DiscPosLess{});
+  {
+    std::string prev_id;
+    bool have_prev = false;
+    by_id.drain([&](const DiscIdKey& k, std::string_view l) {
+      const std::string_view cid = l.substr(k.id_off, k.id_len);
+      if (have_prev && cid == prev_id) return;   // not this id's best row
+      prev_id.assign(cid);
+      have_prev = true;
+      std::string_view f[6];
+      split(l, f, 6);
+      by_pos.add({chrSortKey(f[0]), std::atol(std::string(f[1]).c_str()),
+                  chrSortKey(f[3]), std::atol(std::string(f[4]).c_str()),
+                  f[2].empty() ? '.' : f[2][0], f[5].empty() ? '.' : f[5][0]}, l);
+    });
   }
-  std::sort(rows.begin(), rows.end(), [](const Key& a, const Key& b) {
-    if (a.c1 != b.c1) return a.c1 < b.c1;
-    if (a.p1 != b.p1) return a.p1 < b.p1;
-    if (a.s1 != b.s1) return a.s1 < b.s1;
-    if (a.c2 != b.c2) return a.c2 < b.c2;
-    if (a.p2 != b.p2) return a.p2 < b.p2;
-    if (a.s2 != b.s2) return a.s2 < b.s2;
-    return *a.line < *b.line;            // total order: unknown contigs share a key
-  });
+  const size_t n_out = by_pos.size();
+  if (verbose >= 1 && (id_runs || by_pos.runs()))
+    logLine("[discordant] over the memory budget (", memSizeStr(budget * 2),
+            "); sorted via temp runs (", id, ".postprocess.disc*.run*.tmp.gz)");
 
   const std::string tmp = path + ".postprocess.tmp.gz";
   gzFile out = gzopen(tmp.c_str(), "wb");
   if (!out) throw std::runtime_error("discordant: cannot open " + tmp);
-  if (!header.empty()) { gzwrite(out, header.data(), static_cast<unsigned>(header.size())); gzwrite(out, "\n", 1); }
-  for (const auto& k : rows) {
-    gzwrite(out, k.line->data(), static_cast<unsigned>(k.line->size()));
-    gzwrite(out, "\n", 1);
+  try {
+    if (!header.empty()) gzPutLine(out, header, tmp);
+    by_pos.drain([&](const DiscPosKey&, std::string_view l) { gzPutLine(out, l, tmp); });
+  } catch (...) {
+    gzclose(out);
+    std::remove(tmp.c_str());
+    throw;
   }
-  gzclose(out);
+  if (gzclose(out) != Z_OK) {
+    std::remove(tmp.c_str());
+    throw std::runtime_error("discordant: write failed (disk full?): " + tmp);
+  }
   if (std::rename(tmp.c_str(), path.c_str()) != 0) {
     std::remove(tmp.c_str());
     throw std::runtime_error("discordant: cannot rename " + tmp + " -> " + path);
   }
   const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   logLine("[discordant] one row per cluster id, sorted in ", std::fixed, std::setprecision(1), elapsed,
-          "s: ", n_in, " rows -> ", rows.size(), " clusters");
-  return rows.size();
+          "s: ", n_in, " rows -> ", n_out, " clusters");
+  return n_out;
 }
 
 // ---------- r2c.db PASS / somatic flagging ----------
@@ -2111,9 +2318,14 @@ void splitBySource(const std::string& id, const std::string& suffix,
 // bps.txt.gz gets exactly the sorted/dedup/pass/pass.somatic files that
 // `svaba postprocess` writes for a fresh run.
 size_t sortDedupFilterBpsFiles(const std::string& id, int verbose,
-                               double sv_maxlod) {
+                               double sv_maxlod, double indel_maxlod) {
   std::unordered_set<std::string> pass_cnames, som_cnames;
-  return sortDedupFilterBps(id, verbose, sv_maxlod, pass_cnames, som_cnames);
+  try {
+    return sortDedupFilterBps(id, verbose, sv_maxlod, indel_maxlod, pass_cnames, som_cnames);
+  } catch (const std::exception& e) {   // caught so temp run files are removed
+    std::cerr << "ERROR: bps sort: " << e.what() << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 }
 
 void runPostprocess(int argc, char** argv) {
@@ -2137,6 +2349,14 @@ void runPostprocess(int argc, char** argv) {
               << "recommended SV maxlod cutoff of " << kDefaultSvMaxlod
               << " for pass files (lower = more sensitive, higher = more "
               << "specific)" << std::endl;
+  if (o.indel_maxlod_given)
+    std::cerr << "svaba postprocess: indel maxlod cutoff for pass files = "
+              << o.indel_maxlod << " (--indel-maxlod; recommended "
+              << kDefaultIndelMaxlod << ")" << std::endl;
+  else
+    std::cerr << "svaba postprocess: --indel-maxlod not given; using the "
+              << "recommended indel maxlod cutoff of " << kDefaultIndelMaxlod
+              << " for pass files" << std::endl;
 
   // --- Phase 0: merge per-thread outputs ---------------------------------
   // Must run BEFORE active-suffix detection, since merge creates the single
@@ -2263,10 +2483,24 @@ void runPostprocess(int argc, char** argv) {
   // Auto-detects bps.txt.gz (or .bps.txt); no-ops if absent.
   // Collects PASS/somatic cname sets for Phase 4 r2c filtering.
   std::unordered_set<std::string> pass_cnames, som_cnames;
-  sortDedupFilterBps(o.id, o.verbose, o.sv_maxlod, pass_cnames, som_cnames);
+  if (!o.table_mem.empty()) {
+    g_table_mem_bytes = parseMemSize(o.table_mem);
+    if (g_table_mem_bytes == 0) {
+      std::cerr << "ERROR: --table-mem: cannot parse '" << o.table_mem << "' (e.g. 4G, 500M)\n";
+      std::exit(EXIT_FAILURE);
+    }
+  }
+// An exception here must be caught (not left to std::terminate) so the
+  // sorters' destructors run and remove their temp run files.
+  try {
+    sortDedupFilterBps(o.id, o.verbose, o.sv_maxlod, o.indel_maxlod, pass_cnames, som_cnames);
 
-  // --- Phase 3b: discordant.txt.gz -> one row per cluster id, sorted -----
-  sortDedupDiscordant(o.id, o.verbose);
+    // --- Phase 3b: discordant.txt.gz -> one row per cluster id, sorted -----
+    sortDedupDiscordant(o.id, o.verbose);
+  } catch (const std::exception& e) {
+    std::cerr << "ERROR: svaba postprocess: " << e.what() << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 
   // --- Phase 4: filter r2c.txt.gz to PASS / PASS+somatic contigs ----------
   // Auto-detects r2c.txt.gz; no-ops if absent or no PASS cnames.

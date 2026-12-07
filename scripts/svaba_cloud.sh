@@ -33,6 +33,11 @@
 #                         vCPU quota and avoid overloading the BAM disk.
 #   --spot                use Spot/preemptible VMs (~70% cheaper; can be killed —
 #                         re-run with --resume to fill any shard that was preempted)
+#   --contigs-from-gcs gs://...  each worker fetches this contigs.bam of an earlier
+#                         run and runs --contigs-from on it (assembly skipped).
+#                         "{part}" in the URL becomes the shard number, e.g.
+#                         gs://b/run/ID_part{part}.contigs.bam for a scatter
+#                         with the same shards
 #   --bam-params-gcs gs://...  each worker fetches this insert-size cache and runs
 #                         --bam-params (precompute once with: svaba run --learn-only
 #                         --bam-params p.tsv ... ; gsutil cp p.tsv gs://...)
@@ -48,6 +53,10 @@
 #                         tovcf` when the -G reference and first -t BAM exist here.
 #                         With --resume and nothing left to run, this is a
 #                         merge-only invocation.
+#   --merge-mem-gb N      memory cap (GB) for the local postprocess / tovcf steps
+#                         (default: 85% of this machine's RAM; 0 = no cap). A
+#                         step that exceeds it is killed instead of thrashing
+#                         the machine.
 #   --svaba PATH          svaba binary for the local merge step (default: $SVABA,
 #                         else `svaba` on PATH). Workers always use the image's.
 #   --keep-vms            keep worker VMs running after their shard finishes or
@@ -101,6 +110,7 @@ REGIONS_FILE=""
 SPOT=0              # --spot: use preemptible/Spot VMs (~70% cheaper, can be killed)
 MAX_CONCURRENT=0    # --max-concurrent N: cap simultaneously-running workers (0=all at once)
 CHUNK_MB=0          # --chunk-mb M: fixed-size M-Mb shards across hg38 (instead of chrom groups)
+CONTIGS_FROM_GCS=""  # --contigs-from-gcs gs://...: each worker fetches this contigs.bam and runs --contigs-from
 BAM_PARAMS_GCS=""   # --bam-params-gcs gs://...: each worker fetches this and runs --bam-params
 MAX_HOURS=12        # --max-hours H: GCP deletes each worker after H hours, whatever its state
 RESUME=0            # --resume: skip shards whose done-marker already exists
@@ -135,7 +145,9 @@ while [[ $# -gt 0 ]]; do
     --max-concurrent) MAX_CONCURRENT="$2"; shift 2 ;;
     --chunk-mb)       CHUNK_MB="$2";       shift 2 ;;
     --bam-params-gcs) BAM_PARAMS_GCS="$2"; shift 2 ;;
+    --contigs-from-gcs) CONTIGS_FROM_GCS="$2"; shift 2 ;;
     --max-hours)      MAX_HOURS="$2";      shift 2 ;;
+    --merge-mem-gb)   MERGE_MEM_GB="$2";   shift 2 ;;
     --resume)         RESUME=1;            shift ;;
     --svaba)          SVABA_BIN="$2";      shift 2 ;;
     --merge)          DO_MERGE=1;          shift ;;
@@ -322,6 +334,11 @@ create_worker() {
   local i=$1
   local vm; vm=$(vm_name "$i")
   local SCRIPT_FILE="${SCRIPT_TMPDIR}/startup_${i}.sh"
+  local CF_FETCH="" CF_ARG=""
+  if [[ -n "$CONTIGS_FROM_GCS" ]]; then
+    CF_FETCH="echo 'fetching contigs'; gsutil cp ${CONTIGS_FROM_GCS//\{part\}/$i} /tmp/contigs_from.bam"
+    CF_ARG="--contigs-from /tmp/contigs_from.bam"
+  fi
   # by default each worker deletes itself once its shard is done OR has failed,
   # so it stops billing immediately (no waiting for slow siblings, and it works
   # even if this orchestrator isn't running). --keep-vms opts out (for debugging;
@@ -383,6 +400,7 @@ done
 echo "mounted: \$(mount | grep ${MOUNT})"
 ls ${MOUNT}/
 ${BP_FETCH}
+${CF_FETCH}
 cd /mnt/output
 svaba --version || true
 # jemalloc when the image has it (large win over glibc malloc at >= 16 threads)
@@ -391,7 +409,7 @@ PRE=()
 [ -f \$JEM ] && PRE=(env LD_PRELOAD=\$JEM MALLOC_CONF=background_thread:true,dirty_decay_ms:10000)
 echo "=== starting svaba at \$(date) (allocator: \${PRE[*]:-glibc}) ==="
 stdbuf -oL -eL "\${PRE[@]}" svaba run \\
-  ${SVABA_ARGS_STR} ${BP_ARG} \\
+  ${SVABA_ARGS_STR} ${BP_ARG} ${CF_ARG} \\
   -k ${REGIONS[$((i-1))]} \\
   -a \${PART_ID} \\
   2>&1 | tee \${PART_ID}.startup.log
@@ -597,15 +615,59 @@ if [[ $DO_MERGE -eq 1 ]]; then
     done
   fi
 
+  # Memory cap for the two local steps. Both hold the whole bps table in
+  # memory; on a machine without swap an oversized table does not fail, it
+  # thrashes until the machine is unusable (osteo7, 7 BAMs, 15 GB VM). With the
+  # cap the step is killed at once and this script stops with a message.
+  # Preferred: a systemd scope (limits real memory). Fallback: ulimit -v
+  # (limits address space, so it can trip a little early).
+  if [[ -z "${MERGE_MEM_GB:-}" ]]; then
+    MERGE_MEM_GB=$(awk '/^MemTotal:/ {printf "%d", $2 * 0.85 / 1048576}' /proc/meminfo 2>/dev/null || echo 0)
+  fi
+  CAP=()
+  CAP_KB=0
+  if [[ "${MERGE_MEM_GB:-0}" -gt 0 ]]; then
+    if systemd-run --user --scope -q -p MemoryMax=64M true 2>/dev/null; then
+      CAP=(systemd-run --user --scope -q -p "MemoryMax=${MERGE_MEM_GB}G" -p MemorySwapMax=0)
+      echo "memory cap for postprocess/tovcf: ${MERGE_MEM_GB} GB (systemd scope)"
+    else
+      CAP_KB=$(( MERGE_MEM_GB * 1048576 ))
+      echo "memory cap for postprocess/tovcf: ${MERGE_MEM_GB} GB (ulimit -v; no systemd user scope)"
+    fi
+  else
+    echo "WARNING: no memory cap on postprocess/tovcf (--merge-mem-gb 0 or RAM size unknown)"
+  fi
+  # run_capped LOG CMD...: run under the cap, tee to LOG, stop the merge on failure.
+  run_capped() {
+    local log="$1"; shift
+    local rc=0
+    set +e
+    if [[ $CAP_KB -gt 0 ]]; then
+      ( ulimit -v "$CAP_KB"; "$@" ) 2>&1 | tee "$log"
+    else
+      "${CAP[@]}" "$@" 2>&1 | tee "$log"
+    fi
+    rc=${PIPESTATUS[0]}
+    set -e
+    if [[ $rc -ne 0 ]]; then
+      echo "ERROR: '$1 $2' failed (exit $rc); see $(pwd)/$log" >&2
+      if [[ $rc -eq 137 || $rc -eq 134 ]]; then
+        echo "  It was probably killed by the ${MERGE_MEM_GB} GB memory cap. Rerun the merge on a" >&2
+        echo "  machine with more RAM (--resume does a merge-only call), or raise --merge-mem-gb." >&2
+      fi
+      exit 1
+    fi
+  }
+
   echo "running ${SVABA_BIN} postprocess..."
-  "$SVABA_BIN" postprocess -i "$ID" -t "$THREADS" -m 2G 2>&1 | tee "${ID}.postprocess.log"
+  run_capped "${ID}.postprocess.log" "$SVABA_BIN" postprocess -i "$ID" -t "$THREADS" -m 2G
 
   # tovcf needs the reference and one BAM (header only); run it when both are
   # visible from this machine at the paths the workers used.
   TOVCF_CMD=("$SVABA_BIN" tovcf -i "${ID}.bps.sorted.dedup.txt.gz" -b "$FIRST_BAM" -G "$REF_FA" -a "$ID")
   if [[ -n "$REF_FA" && -f "$REF_FA" && -n "$FIRST_BAM" && -f "$FIRST_BAM" ]]; then
     echo "running ${SVABA_BIN} tovcf..."
-    "${TOVCF_CMD[@]}" 2>&1 | tee "${ID}.tovcf.log"
+    run_capped "${ID}.tovcf.log" "${TOVCF_CMD[@]}"
   else
     echo "tovcf skipped (reference / BAM not present at the worker paths on this machine). Run:"
     echo "  ${SVABA_BIN} tovcf -i ${ID}.bps.sorted.dedup.txt.gz -b <any input BAM> -G <ref.fa> -a ${ID}"

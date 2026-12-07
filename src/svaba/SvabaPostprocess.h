@@ -28,7 +28,8 @@
 //     Idempotent: auto-skips when header already has svaba_postprocess PG.
 //
 //   Phase 3: Sort + dedup + filter bps.txt.gz.
-//     In-memory: contiguous slab + lightweight sort index. Canonical AB==BA
+//     Memory-bounded sort (in memory up to --table-mem, temp run files
+//     beyond it; same output either way). Canonical AB==BA
 //     dedup; winner = PASS row first, then highest maxlod, then lowest
 //     somlod. Outputs: .sorted, .sorted.dedup, .sorted.dedup.pass,
 //     .sorted.dedup.pass.somatic.
@@ -45,7 +46,7 @@
 //
 // CLI:  svaba postprocess -i <ID> [-t THREADS] [-m MEM] [-v V]
 //                         [--sort-only | --dedup-only] [--split]
-//                         [--sv-maxlod X]
+//                         [--sv-maxlod X] [--indel-maxlod X]
 void runPostprocess(int argc, char** argv);
 
 #include <cstddef>
@@ -57,5 +58,10 @@ void runPostprocess(int argc, char** argv);
 // Non-INDEL PASS rows with maxlod < sv_maxlod are kept out of the .pass
 // files (they stay in .sorted.dedup). kDefaultSvMaxlod is the recommended value.
 inline constexpr double kDefaultSvMaxlod = 8.0;
+// Same for INDEL PASS rows with maxlod < indel_maxlod (2.8.0). svaba run's
+// LOWLOD gate (--lod, default 1) is deliberately loose; at that level most
+// somatic indel calls in homopolymer runs >= 9 bp are sequencing errors.
+inline constexpr double kDefaultIndelMaxlod = 3.0;
 std::size_t sortDedupFilterBpsFiles(const std::string& id, int verbose,
-                                    double sv_maxlod = kDefaultSvMaxlod);
+                                    double sv_maxlod = kDefaultSvMaxlod,
+                                    double indel_maxlod = kDefaultIndelMaxlod);

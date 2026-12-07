@@ -214,6 +214,40 @@ size_t preferStandardChromosomes(BamRecordPtrVector& alns, int maxStdChr) {
   return n_swaps;
 }
 
+// A fragment has a "local competitor" when a near-equal secondary placement
+// of the same contig bases (>= SECONDARY_FRAC of the score, >= 80% reciprocal
+// query overlap) lies within kLocalCompetitorDist of ANOTHER fragment of the
+// contig, while the fragment itself is far from it (other chromosome, or
+// further than that distance). The long-range junction then has a nearly as
+// good local explanation, so the fragment's confidence is set to 0 (see the
+// tagging loop). Must run before the secondaries are stripped.
+inline constexpr int kLocalCompetitorDist = 1'000'000;
+
+std::vector<const SeqLib::BamRecord*>
+fragmentsWithLocalCompetitor(const BamRecordPtrVector& alns) {
+  std::vector<const SeqLib::BamRecord*> out;
+  auto near = [](const SeqLib::BamRecord& a, const SeqLib::BamRecord& b) {
+    return a.ChrID() == b.ChrID() &&
+      std::abs(a.Position() - b.Position()) <= kLocalCompetitorDist;
+  };
+  for (const auto& f : alns) {
+    if (!f || !f->MappedFlag() || f->SecondaryFlag()) continue;
+    const auto f_qi = queryInterval(*f);
+    bool hit = false;
+    for (const auto& s : alns) {
+      if (hit) break;
+      if (!s || !s->MappedFlag() || !s->SecondaryFlag()) continue;
+      if (reciprocalOverlap(f_qi, queryInterval(*s)) < 0.80) continue;
+      for (const auto& g : alns) {
+        if (!g || g == f || !g->MappedFlag() || g->SecondaryFlag()) continue;
+        if (!near(*f, *g) && near(*s, *g)) { hit = true; break; }
+      }
+    }
+    if (hit) out.push_back(f.get());
+  }
+  return out;
+}
+
 } // anon namespace
 
 SvabaRegionProcessor::SvabaRegionProcessor(SvabaSharedConfig& sh_cf) : sc(sh_cf)
@@ -790,16 +824,47 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   // carry a record of which engine produced them, e.g.
   //   c_fermi_chr12_18000000_20000000_0
   //   c_sga_chr12_18000000_20000000_0
-  string ctg_prefix = string("c_") + svaba::kAssemblerTag + "_" +
-    region.ChrName(sc.header) + "_" +
-    std::to_string(region.pos1) + "_" +
-    std::to_string(region.pos2);
+  string ctg_prefix = svaba::contigWindowPrefix(region, sc.header);
   
   // where to store the AlignedContigs for this region 
   std::unordered_map<std::string, AlignedContig> all_AlignedContigs_this_region;
 
   // setup the engine and peform assembly
   UnalignedSequenceVector all_unaligned_contigs_this_region;
+
+  // --contigs-from: take this window's contigs and their genome alignments
+  // from an earlier run's contigs.bam instead of assembling and aligning.
+  // The records were written after alt-demotion, secondary stripping and
+  // score tagging, so they are used as they are. The contig sequence is
+  // recovered the way AlignedContig does it (first record by position,
+  // reverse-complemented back if that record is reverse-aligned), and the
+  // contigs are put back in assembler order (the <N> of the name) because
+  // the read-to-contig index is built in that order.
+  const bool replay_contigs = static_cast<bool>(sc.contig_store);
+  std::unordered_map<std::string, BamRecordPtrVector> replay_alignments;
+  if (replay_contigs) {
+    auto it = sc.contig_store->find(ctg_prefix);
+    if (it != sc.contig_store->end()) {
+      for (const auto& rec : it->second)
+	replay_alignments[rec->Qname()].push_back(rec);
+      std::vector<std::pair<long, std::string>> order;
+      order.reserve(replay_alignments.size());
+      for (const auto& [name, v] : replay_alignments)
+	order.emplace_back(std::atol(name.c_str() + name.rfind('_') + 1), name);
+      std::sort(order.begin(), order.end());
+      for (const auto& [num, name] : order) {
+	auto& v = replay_alignments[name];
+	std::stable_sort(v.begin(), v.end(),
+			 SeqLib::BamRecordSort::ByReadPositionSharedPtr());
+	std::string seq = v.front()->Sequence();
+	if (v.front()->ReverseFlag())
+	  SeqLib::rcomplement(seq);
+	all_unaligned_contigs_this_region.push_back(SeqLib::UnalignedSequence(name, seq));
+      }
+    }
+  }
+
+  if (!replay_contigs) {
 #ifndef FERMI  
   {
     //    std::cerr << " SGA" << std::endl;
@@ -922,6 +987,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
       
     }
 #endif
+  } // !replay_contigs
     
   unit.st.contig_count = all_unaligned_contigs_this_region.size();
   
@@ -952,6 +1018,14 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   // loop and process unaligned contigs
   //vector<AlignedContig> alc; // where to put the contigs
   BamRecordPtrVector all_aligned_contigs_this_region; // contig-to-genome alignments
+  // Contigs that are kept: long enough AND with at least one genome alignment,
+  // i.e. exactly the contigs written to contigs.bam. Only these go into the
+  // read-to-contig index below (2.7.0). Before, every assembled contig did,
+  // including ones svaba never builds a breakpoint from; reads are credited by
+  // comparing their contig alignment with their reference alignment, not with
+  // other contigs, so those extra contigs did no work -- and leaving them out
+  // makes contigs.bam a complete record of the assembly (--contigs-from).
+  UnalignedSequenceVector kept_contigs;
   size_t count_contigs_of_size = 0;
   for (auto& i : all_unaligned_contigs_this_region) {
     
@@ -984,6 +1058,9 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
     
     // do the main realignment of unaligned contigs to the reference genome
     BamRecordPtrVector human_alignments;
+    if (replay_contigs)
+      human_alignments = replay_alignments[i.Name];
+    else
     unit.bwa_aligner->alignSequence(i.Seq, i.Name,
 				    human_alignments,
 				    false, SECONDARY_FRAC,
@@ -998,11 +1075,17 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
     // This prevents real breakpoints from being lost when one fragment
     // of a split-mapped contig lands on e.g. chr11_JH159136v1_alt
     // instead of chr11 proper.
-    size_t n_demoted = preferStandardChromosomes(human_alignments,
-                                                  sc.opts.maxMateChrID);
+    size_t n_demoted = replay_contigs ? 0 :
+      preferStandardChromosomes(human_alignments, sc.opts.maxMateChrID);
     SVABA_TRACE_IF(n_demoted > 0, i.Name,
                    "TP2b alt-demotion: swapped " << n_demoted
                    << " fragment(s) from non-standard to standard chr");
+
+    // fragments whose long-range placement has a near-equal local alternative
+    // (needs the secondaries; pointers stay valid, the records are shared_ptrs)
+    const std::vector<const SeqLib::BamRecord*> local_competitor =
+      replay_contigs ? std::vector<const SeqLib::BamRecord*>()
+                     : fragmentsWithLocalCompetitor(human_alignments);
 
     // Strip secondaries — they were only needed for alt-demotion above.
     // AlignedContig's constructor assumes non-secondaries come first;
@@ -1014,11 +1097,27 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
                      }),
       human_alignments.end());
 
+    // no genome alignment at all: nothing is written to contigs.bam and no
+    // breakpoint can come from it, so the contig is dropped here
+    if (human_alignments.empty()) {
+      SVABA_TRACE(i.Name, "TP2c SKIP contig has no genome alignment");
+      continue;
+    }
+    kept_contigs.push_back(i);
+
     // provide a svaba-specific continuous "alignment score"
     for (auto& ba : human_alignments) {
+      if (replay_contigs) break;   // already tagged in the earlier run
       if (!ba) continue;
       if (!ba->MappedFlag()) continue;
-      const auto s = svaba::scoreContigAlignment(*ba);
+      auto s = svaba::scoreContigAlignment(*ba);
+      if (std::find(local_competitor.begin(), local_competitor.end(), ba.get())
+          != local_competitor.end()) {
+        s.confidence = 0.0;
+        s.reason = "local_competitor";
+        SVABA_TRACE(i.Name, "TP4b local competitor: fragment chr" << ba->ChrID()
+                    << ":" << ba->Position() << " confidence -> 0");
+      }
       svaba::tagContigAlignment(*ba, s);
     }
 
@@ -1100,7 +1199,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 
   // Make a BWA mapper of the contigs themselves
   BWAIndexPtr contig_bwa_index = std::make_shared<BWAIndex>();
-  contig_bwa_index->ConstructIndex(all_unaligned_contigs_this_region);
+  contig_bwa_index->ConstructIndex(kept_contigs);
   BWAAligner contig_bwa_aligner(contig_bwa_index);
   
   sc.logger.log(sc.opts.verbose > 0, sc.opts.verbose_log, "...aligning reads to contigs");
@@ -1185,7 +1284,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
         for (const auto& rc : read2contigs) {
           int as = 0; rc->GetIntTag("AS", as);
           SVABA_READ_TRACE(i->Qname(), "R2C HIT: contig="
-            << all_unaligned_contigs_this_region[rc->ChrID()].Name
+            << kept_contigs[rc->ChrID()].Name
             << " AS=" << as
             << " rc=" << rc->ReverseFlag()
             << " CIGAR=" << rc->CigarString());
@@ -1220,7 +1319,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 	  this_r2c.rc = true;
 
 	this_r2c.AddAlignment(r); // doesn't copy any memory
-	const std::string& contig_name = all_unaligned_contigs_this_region[r->ChrID()].Name;
+	const std::string& contig_name = kept_contigs[r->ChrID()].Name;
 	i->AddR2C(contig_name, this_r2c);
 
 	// SvABA2.0: stamp the bz:Z aux tag on the svabaRead pointer
@@ -1903,6 +2002,23 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
       std::map<std::string, std::unordered_set<std::string>> pooled;
       for (auto* b : rows) b->poolSupportInto(pooled);
       for (auto* b : rows) b->setPooledSupport(pooled);
+      // The DUPREADS gate counts distinct split-read starts. With pooled
+      // support it must count the event's starts: a junction that credited
+      // 0-1 reads itself (e.g. a transduction row) but carries the event's
+      // pooled reads was vetoed as DUPREADS (36 rows with maxlod >= 8 in the
+      // osteo7 QC run, germline insertions among them).
+      std::unordered_set<int> starts;
+      bool live = false;
+      for (auto* b : rows)
+        if (b->nsplit_starts >= 0) {
+          live = true;
+          starts.insert(b->split_start_set.begin(), b->split_start_set.end());
+        }
+      if (live)
+        for (auto* b : rows) {
+          b->split_start_set = starts;
+          b->nsplit_starts = static_cast<int>(starts.size());
+        }
     }
   }
 

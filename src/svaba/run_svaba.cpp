@@ -35,6 +35,55 @@
 #include "SvabaOutputWriter.h"
 #include "SvabaAssemblerEngine.h"
 #include "SvabaAssemblerConfig.h"
+#include "SeqLib/BamReader.h"
+#include <unordered_set>
+
+// --contigs-from: load the contig alignment records of an earlier run for the
+// windows this run will process. A contig is named <window prefix>_<N>C, and
+// the window prefix is what SvabaRegionProcessor::process builds from its
+// region (svaba::contigWindowPrefix), so records are keyed by it.
+static void loadContigStore(SvabaSharedConfig& sc, const SeqLib::GRC& regions) {
+  const std::string& path = sc.opts.contigsFrom;
+  SeqLib::BamReader r;
+  if (!r.Open(path)) {
+    std::cerr << "ERROR: --contigs-from: cannot open " << path << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  // the records carry chromosome ids, so the sequence table must be the same
+  const SeqLib::BamHeader& h = r.Header();
+  bool same = h.NumSequences() == sc.header.NumSequences();
+  for (int i = 0; same && i < h.NumSequences(); ++i)
+    same = h.IDtoName(i) == sc.header.IDtoName(i) &&
+           h.GetSequenceLength(i) == sc.header.GetSequenceLength(i);
+  if (!same) {
+    std::cerr << "ERROR: --contigs-from: " << path << " was made with a different "
+              << "reference (sequence names/lengths differ from -G)" << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  r.SetThreads(std::max(1, sc.opts.numThreads));
+  std::unordered_set<std::string> want;
+  for (const auto& g : regions)
+    want.insert(svaba::contigWindowPrefix(g, sc.header));
+  auto store = std::make_shared<std::unordered_map<std::string, SeqLib::BamRecordPtrVector>>();
+  size_t n = 0, kept = 0;
+  while (auto opt = r.Next()) {
+    ++n;
+    const std::string qn = opt->Qname();
+    const size_t k = qn.rfind('_');
+    if (k == std::string::npos)
+      continue;
+    const std::string prefix = qn.substr(0, k);
+    if (!want.count(prefix))
+      continue;
+    (*store)[prefix].push_back(std::make_shared<SeqLib::BamRecord>(std::move(*opt)));
+    ++kept;
+  }
+  sc.logger.log(true, true, "...--contigs-from: loaded ", SeqLib::AddCommas(kept),
+                " of ", SeqLib::AddCommas(n), " contig alignment records for ",
+                SeqLib::AddCommas(store->size()), " of ", SeqLib::AddCommas(want.size()),
+                " windows from ", path, " (assembly and contig alignment are skipped)");
+  sc.contig_store = store;
+}
 
 using SeqLib::BWAIndex;
 using SeqLib::BWAAligner;
@@ -407,6 +456,9 @@ void runsvaba(int argc, char** argv) {
       // actually gets queued.
     }
   }
+
+  if (!opts.contigsFrom.empty())
+    loadContigStore(sc, regionsToRun);
 
   sc.total_regions_to_process = regionsToRun.size();
   if (sc.total_regions_to_process < opts.numThreads) {

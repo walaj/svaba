@@ -111,5 +111,16 @@ namespace svabaUtils {
   SubstringList find_long_dinuc_repeats(const std::string& s);
 
   SubstringList find_long_homopolymers(const std::string& s);  
+
+  // One field of /proc/meminfo in kB (e.g. "MemAvailable"), -1 if unreadable.
+  long long memInfoKb(const char* key);
+
+  // Exit(1) with a clear message when MemAvailable has dropped below the
+  // floor: max(1 GB, 5% of MemTotal), or SVABA_MEM_FLOOR_MB (0 disables).
+  // For loaders whose memory grows with the input (tovcf, postprocess bps
+  // sort): on a machine without swap, running out does not fail, it
+  // thrashes. `what` names the step, `n_loaded` the rows held so far.
+  // No-op where /proc/meminfo is absent.
+  void requireMemHeadroom(const char* what, size_t n_loaded);
   
 }

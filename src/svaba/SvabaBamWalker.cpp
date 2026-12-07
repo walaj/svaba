@@ -53,6 +53,36 @@ static int threePrimeSoftClip(const svabaRead& r) {
 // read-through; it is the far anchor of a junction-spanning read.
 static const int MIN_SPLIT_ANCHOR_CLIP = 10;
 
+// Reference gap (bp) between the two reads of an outward-facing (RF) pair on
+// one chromosome: start of the forward (right-hand) read minus the end of the
+// reverse (left-hand) read. <= 0 means the reads overlap. For the reverse read
+// both numbers are its own. For the forward read the mate's end comes from the
+// MC (mate CIGAR) tag; without MC it is taken as mate start + this read's
+// length, which is too far right when the mate is soft-clipped, so the gap is
+// underestimated and the pair is more likely to be dropped (the old behavior)
+// -- the safe direction.
+static int rfPairGap(const svabaRead& r) {
+  if (r.ReverseFlag())
+    return r.MatePosition() - r.PositionEnd();
+  int mate_end = -1;
+  std::string mc;
+  if (r.GetZTag("MC", mc) && !mc.empty()) {
+    int ref_len = 0, n = 0;
+    bool ok = true;
+    for (char c : mc) {
+      if (c >= '0' && c <= '9') { n = n * 10 + (c - '0'); continue; }
+      if (c == 'M' || c == 'D' || c == 'N' || c == '=' || c == 'X') ref_len += n;
+      else if (c != 'I' && c != 'S' && c != 'H' && c != 'P') { ok = false; break; }
+      n = 0;
+    }
+    if (ok && ref_len > 0)
+      mate_end = r.MatePosition() + ref_len;
+  }
+  if (mate_end < 0)
+    mate_end = r.MatePosition() + r.Length();
+  return r.Position() - mate_end;
+}
+
 static bool hasAdapter(const svabaRead& r) {
 
   // keep reads with indels or unmapped mate — could be real SV signal
@@ -368,19 +398,25 @@ SeqLib::GRC svabaBamWalker::readBam(svabaThreadUnit& unit) {
     }
 
     // Special rule to filter "RF" "discordants" that are just overlapping read
-    // pairs (fragment shorter than ~2x readlen makes a concordant FR pair look
-    // RF with a small insert size). This ONLY applies within a chromosome —
-    // an interchromosomal pair reports isize=0 by SAM convention (TLEN is 0
-    // across references), NOT because the reads overlap, so without the
-    // !Interchromosomal() guard this silently dropped every interchromosomal
-    // RF discordant read (translocation support).
+    // pairs: when the fragment is shorter than the read, both reads cover the
+    // whole fragment and the reverse read can start left of the forward read,
+    // so a concordant pair looks outward-facing (62-10,000 such pairs per Mb
+    // in real libraries). In that artifact the two reads always OVERLAP on
+    // the reference. The test used to be |isize| < max(200, 2*readlen), which
+    // also removed the everted pairs of a small tandem duplication (apparent
+    // insert ~ dup length - fragment length, so every dup up to ~700 bp):
+    // there the reads do NOT overlap. So test the overlap itself (2.6.5).
+    // Intrachromosomal only (see rfPairGap).
     if (s->PairOrientation() == SeqLib::Orientation::RF &&
-	!s->Interchromosomal() &&
-	std::abs(s->InsertSize()) < std::max(200, sc.readlen * 2)) {
-      SVABA_READ_TRACE_IF(rule_pass, s->Qname(),
-        "REJECT RF overlap isize=" << s->InsertSize()
-        << " threshold=" << std::max(200, sc.readlen * 2));
-      rule_pass = false;
+	!s->Interchromosomal()) {
+      const int gap = rfPairGap(*s);
+      if (gap < RF_OVERLAP_MIN_GAP) {
+	SVABA_READ_TRACE_IF(rule_pass, s->Qname(),
+	  "REJECT RF overlap gap=" << gap
+	  << " isize=" << s->InsertSize()
+	  << " min_gap=" << RF_OVERLAP_MIN_GAP);
+	rule_pass = false;
+      }
     }
 
     // for mate regions, be more strict

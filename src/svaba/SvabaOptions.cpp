@@ -104,6 +104,12 @@ Output & DBs:
       --me-fasta <FILE>   mobile-element consensus FASTA (sense strand, no
                          poly-A) replacing the built-in L1HS/AluY/SVA_F set
       --no-mei            turn off mobile-element insertion recognition
+      --contigs-from <BAM>
+                         reuse the contigs (and their genome alignments) from
+                         the contigs.bam of an earlier run instead of
+                         assembling. For re-scoring after changes downstream
+                         of assembly; the inputs, reference, regions, read
+                         filtering and error correction must be the same
       --germline-sv <FILE>
                          BED of known germline SVs
       --dbsnp <VCF>       DBSNP VCF of known variants
@@ -193,6 +199,7 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
     {"annotation", required_argument,      nullptr,  1703},
     {"me-fasta",   required_argument,      nullptr,  1704},
     {"no-mei",     no_argument,            nullptr,  1705},
+    {"contigs-from", required_argument,    nullptr,  1706},
     // --dump-reads: runtime opt-in for corrected + discordant-reads BAMs.
     // Single flag, both side effects — see comment in SvabaOptions.h.
     // Weird-reads BAM is deliberately not on this flag (compile-time only).
@@ -262,6 +269,7 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
       case 1703: o.annotationFile.push_back(optarg); break;
       case 1704: o.meFasta = optarg; break;
       case 1705: o.noMei = true; break;
+      case 1706: o.contigsFrom = optarg; break;
 
       // --dump-reads is the single runtime knob for all per-read detail
       // outputs. Flip all three flags together here; any call-site

@@ -81,8 +81,11 @@ into the `svaba extract-pairs` subcommand.
 
 ## Versioning — Claude owns this
 
-**Claude is responsible for svaba's version number and the printed header.** On
-every *meaningful* change (a feature, a fix that alters output, a schema/CLI
+**Claude is responsible for svaba's version number and the printed header.**
+**Do not bump for every change** (author, 2026-12-04: the bumps were too
+frequent): collect changes under `[Unreleased]` in the CHANGELOG and bump at a
+real milestone (a commit / release, or when asked). When a bump is due, on a
+*meaningful* change (a feature, a fix that alters output, a schema/CLI
 change — not pure comments/docs), before finishing:
 
 1. Bump `SVABA_VERSION` (and set `SVABA_DATE` to the current `MM/YYYY`) in
@@ -99,7 +102,7 @@ change — not pure comments/docs), before finishing:
    version.
 
 The git **commit** is stamped automatically by CMake (`SvabaGitVersion.h`) — do
-not hand-edit that. Current line: **2.6.0 (11/2026)** (uncommitted; see
+not hand-edit that. Current line: **2.8.0 (12/2026)** (uncommitted; see
 CHANGELOG for the 2.3.1→2.4.0 determinism + tag-trim work and the 2.5.0
 extract-pairs FASTA/counts work this cycle).
 
@@ -495,9 +498,9 @@ already done, so reruns are near-instant):
      renamed over on success / unlinked on failure. End state per suffix is
      exactly `${ID}.${suffix}.bam(.bai)`; no `.sorted` / `.deduped` flotsam.
 3. **Sort + dedup + PASS/somatic filter of `bps.txt.gz`** -- fully in-process
-   now (replaces the GNU `sort` + awk pipeline the shell script used).
-   Decompress `bps.txt.gz` into one contiguous slab, build a lightweight
-   index, and `std::sort` by `chr1(V), pos1, strand1, chr2(V), pos2, strand2,
+   (replaces the GNU `sort` + awk pipeline the shell script used) and, since
+   2.6.3, memory-bounded (see "Bounded table sort" below). Rows are sorted by
+   `chr1(V), pos1, strand1, chr2(V), pos2, strand2,
    maxlod(desc)` (chr key matches GNU `sort -V`: chr1..22 -> 1..22, X -> 23,
    Y -> 24, M -> 25, non-standard -> end). **Dedup is by canonical breakpoint
    pair**: each pair is canonicalized (lesser breakend first) so reciprocal
@@ -531,10 +534,30 @@ already done, so reruns are near-instant):
 5. **Optional split-by-source** (`--split`) -- demuxes the dedup-eligible
    BAMs by the first 4 chars of each QNAME into `${ID}.${suffix}.${prefix}.bam`.
 
+**Bounded table sort (2.6.3).** `TableSorter<Key, Less>` in
+`SvabaPostprocess.cpp`: rows (key computed once + line bytes in 32 MB blocks)
+are held up to a byte budget; past it the held rows are sorted and written as
+a run (`${ID}.postprocess.<what>.run<N>.tmp.gz`, gzip level 1, binary
+key+len+line records), and `drain()` k-way merges the runs. `Less` must be a
+total order (both tables end on the line bytes), so output is byte-identical
+at any budget (checked at 2 MB / 20 MB / 2 GB against the 2.6.0 binary).
+Budget: `--table-mem` > `SVABA_TABLE_MEM` > 40% of MemAvailable
+(`tableMemBudget`). bps: sorter 1 (rows) -> `.bps.sorted.txt.gz` + one
+`BpsPairRec` per row into sorter 2 (canonical pair, then PASS / maxlod /
+somlod / sorted rank) -> first record of each pair sets a bit in `is_winner`
+-> `.bps.sorted.txt.gz` is read back to write dedup / pass / somatic.
+Discordant: sorter by (id, reads desc, line) -> first row per id -> sorter by
+coordinate. Not bounded: one bit per row, the PASS cname sets. More than 1000
+runs is an error (raise `--table-mem`). Exceptions in these steps are caught
+in `runPostprocess` (and `sortDedupFilterBpsFiles`, the refilter entry) so
+the sorters' destructors remove the temp files. Gotcha found while writing it:
+after a spill, keeping the doubled item array made its capacity alone exceed
+the budget, so every row became its own run.
+
 CLI: `svaba postprocess -i <ID> [options]`. Flags: `-t/--threads`,
 `-m/--mem` (per samtools-sort thread, e.g. `4G`), `--sort-only` (sort + @PG +
 index, skip dedup), `--dedup-only` (skip sort, assume already coordinate-
-sorted), `--split`, `--sv-maxlod X`, `-v/--verbose`, `-h/--help`.
+sorted), `--split`, `--sv-maxlod X`, `--table-mem SIZE`, `-v/--verbose`, `-h/--help`.
 
 **`--sv-maxlod` (default 8, `kDefaultSvMaxlod` in `SvabaPostprocess.h`)** is
 the SV evidence floor for the final call set, added 2.5.1 because the SV
@@ -674,6 +697,33 @@ Verified vs `Homo_sapiens_assembly38.fasta`: symbolic 239/239, BND 72/72,
 indels 200/200 now match `reference[POS]`. **bps.txt.gz was always correct**
 (it stores pos1+ref@b1 and pos2+alt@b2 separately); the bug was tovcf-only and
 affects only the symbolic SV REF column — re-run `svaba tovcf` to regenerate.
+
+**Streaming + memory (2.6.1 / 2.6.2).** Until 2.6.0 tovcf built a heap
+`BreakPoint` + `VCFEntryPair` (~5.5 kB) for every row, filtered at write time
+and re-sorted: the osteo7 7-BAM genome-wide table (5.14M rows, 1.17M PASS)
+needed ~28 GB and thrashed a 15 GB no-swap VM until reboot (no OOM kill).
+Now (default, no `--dedup`) `VCFFile::convertStreaming` / `streamPass`
+(`vcf.cpp`, end of file) does one pass: non-PASS rows are dropped from the raw
+line unless `--include-nonpass` (cols 0-based 31 conf, 29 cname, 59 me_event;
+rows with an me_event are kept, a dropped row still counts toward
+`VCF_SECONDARY_CAP`, whose counter is keyed by a 64-bit hash of the cname);
+indels are formatted and written at once (`VcfLineSink` streaming mode checks
+position order within a chromosome and that no chromosome comes back; on a
+violation the whole pass is redone with indel lines held and sorted); SV
+records are held as text lines and sorted by (chr id, POS, arrival) at the
+end; rows with `me_side` + `me_event` are held as parsed rows and turned into
+`<INS:ME>` records at the end. osteo7: 0.5 GB, 2m16s; what remains is the
+41,986 MEI rows and the cap counter. Same records as 2.6.0 except: record ids
+(32-bit hash, salted on collision via `g_hash_avoid`, so they depend on which
+rows were loaded), tie order, and MEI records where `build_mei_record` used to
+depend on row order (it now sorts the group best-first). `--dedup` still uses
+the ctor + `writeSvsSingleFile`/`writeIndelsSingleFile` path (all rows in
+memory); `run_svaba`/`refilter` VCF writing is unchanged. Guards:
+`svabaUtils::requireMemHeadroom` (`SvabaUtils.cpp`) is called every 16k rows
+here and every 65k lines in the postprocess bps slab loader and exits when
+MemAvailable < max(1 GB, 5% RAM) (`SVABA_MEM_FLOOR_MB`, 0 = off);
+`svaba_cloud.sh --merge-mem-gb` caps the merge steps. The postprocess bps and
+discordant sorts are memory-bounded since 2.6.3 ("Bounded table sort").
 
 Not-yet-done on this subcommand: bgzip-proper (current `--plain=false`
 output is plain gzip, which bcftools accepts but tabix doesn't index
@@ -1636,6 +1686,15 @@ strips the repeated header lines from the concatenated `bps.txt.gz` and
 Check: a run split into two fake shards merges to byte-identical bps subsets,
 discordant table and VCFs.
 
+**Merge memory cap (2026-11-26).** The local postprocess + tovcf steps run
+through `run_capped` under `systemd-run --user --scope -p MemoryMax=<N>G`
+(`--merge-mem-gb N`, default 85% of RAM, 0 = off; `ulimit -v` when no systemd
+user scope). A capped step is killed (exit 137) and the script stops with a
+message. Added after the osteo7 gather thrashed the VM in tovcf (see the tovcf
+"Streaming + memory" note). Sizing for the merge machine: bps sort =
+postprocess table sorts use 40% of available memory (temp runs beyond it;
+needs disk ~ the gzip-1 size of the table); tovcf < 1 GB.
+
 Architecture rationale: svaba's bottleneck is BWA FM-index random
 lookups, which are latency-bound and NUMA-hostile. Multi-socket servers
 waste half their threads on cross-socket access. Small single-socket VMs
@@ -2017,7 +2076,139 @@ only, 2=90% aligned, 4=15 bp anchor, 8=20-pt margin; compare with
 `strict_cmp.py`): every mask gives somatic 27 -> 1; primary-only alone keeps
 germline 47/48 and flagged-tumor germline ALT x0.78 (median t001 14 -> 11,
 t002 49 -> 40); all four together x0.45-0.5 (medians 1 and 6); the margin is
-the costly one. So only bit 1 shipped. Whole-genome effect not yet measured.
+the costly one. So only bit 1 shipped.
+
+**Whole-genome results (2026-11-26/27, 2.6.0 worker image, cloud scatter).**
+- osteo7 (7 BAMs): somatic SVs 31,852 -> 554; SVs with >=2 alt reads in >=2
+  normals 14,686 -> 13,351 (most of the lost ones are PASS but under maxlod 8).
+- On/off experiment, `/mnt/wgs/svaba_history/2026-11_263/scatter_simchim`
+  (sim tumor + Personalis tumor + Natera tumor, three normals; `simchim_on` vs
+  `simchim_off` = `--no-artifact-adjust`; scores in `../runs/simchim_{on,off}`):
+  somatic SVs supported only by the two flagged tumors 33,618 -> 306; sim-only
+  somatic SVs 5,475 -> 5,500; sim recall 90.5% both ways.
+- Open: sim recall is 92.9% when the sim pair is run alone and 90.5% in this
+  6-BAM run (351 truth events lost, 90 gained; same on and off). Lost ones
+  include true somatic indels with 0 alt in all normals but one stray alt/KC
+  read across three normals, and at least one PASS indel with somlod 3.25 and
+  somatic=0 (chr8:114047422). Not yet investigated.
+- Clean data unchanged: HG008 (F1 0.776) and simwgs (92.9% / 98.9%) scatter
+  scores equal 2026-11_mei3 exactly (`2026-11_263/runs/{hg008,simwgs}`).
+- 2 of 128 shards aborted with `Fatal glibc error: malloc assertion failure in
+  __malloc_arena_thread_freeres` (jemalloc LD_PRELOAD on the worker image);
+  rerun with `--resume` succeeded.
+- Truth-set work in progress: Manta 1.6 + Strelka 2.9.10 per tumor/normal pair
+  on VMs `truth-{pers,natera,ucla-t1,ucla-t2}` (self-deleting), output
+  `gs://osteosarc-genomics/svaba/osteo7_truth_20261126/`; gnomAD-SV v4.1 in
+  `/mnt/wgs/svaba_history/_exp/truth/db`.
+- **Truth set, first version (2026-11-27):** `~/scripts/svaba_history/osteo7_truth.py`
+  -> `/mnt/wgs/svaba_history/_exp/truth/set/osteo7_truth.tsv` (355,201 candidate
+  SVs, tier column; tier rules in the script docstring; Manta/Strelka VCFs in
+  `_exp/truth/calls/<pair>/`). Counts in the pass file, 2.5.0 baseline -> 2.6.0 QC:
+  GERM_HIGH 7,179 -> 6,757 (the 422 lost are all gnomAD sites with median 2 normal
+  alt reads), GERM_MED 11,412 -> 10,222, SOM_HIGH 249 -> 219, SOM_MED 262 -> 113,
+  SOM_LOW 1,836 -> 30, flagged-libraries-only 59,931 -> 712. Manta itself calls
+  356k PASS somatic BNDs on the Personalis pair, and the Personalis + Natera
+  tumors share ~50k junctions seen nowhere else, so the two flagged libraries
+  are not independent evidence. 5,188 GERM_HIGH sites are Manta + gnomAD only
+  (2,651 DEL, 1,738 INS; svaba has no PASS row) -- not examined. Strelka indels
+  not used yet.
+- **Manta 1.6 on the two truth benchmarks (2026-11-27)**, same scorers
+  (`~/scripts/svaba_history/score_manta_bench.sh`, output
+  `/mnt/wgs/svaba_history/_exp/manta_bench/`, VCFs also in
+  `gs://osteosarc-genomics/svaba/manta_bench_20261127/`; launcher
+  `~/scripts/osteo7_truth/launch_manta_bench.sh`, ~10 min on n2-standard-48).
+  simwgs, events >= 50 bp (4,917): Manta recall 94.0% / precision 99.9% (4 FP),
+  svaba 2.6.3 93.2% / 99.7% (15 FP); found by both 4,514, svaba only 71, Manta
+  only 107, neither 225. Manta reports nothing < 50 bp (6,000 truth events,
+  svaba 92.7%). HG008 truvari: Manta TP 157 / FP 79 / FN 53, F1 0.745; svaba
+  TP 156 / FP 56 / FN 54, F1 0.776. On osteo7 germline SVs Manta looks better
+  (76% of its calls at gnomAD sites vs 28% for svaba; the GERM_MED tier is
+  therefore doubtful).
+- **Autopsy of the 107 simwgs events Manta finds and svaba misses (2026-11-28;
+  `_exp/manta_bench/mo/{autopsy.tsv,rows.tsv}`), none fixed yet:**
+  (1) 34 tandem DUPs of 316-771 bp (17 PASS somatic with 3-4 reads, maxlod < 8;
+  17 no row). DUP recall 300-700 bp: svaba 61-74%, Manta 85-90%. Cause: the
+  "RF overlap" filter in `readBam` (`|isize| < max(200, 2*readlen)`) drops the
+  everted pairs of a small tandem dup; at 4 sites checked, all 6-20 everted
+  tumor reads had |isize| < 300 (0 in the normal). (2) 60 assembled, somatic,
+  then vetoed: WEAKCONTIG 26, LOWMAPQ 15, BLACKLIST 9, LOWMATCHLEN 3,
+  LOWMAPQDISC 3, COMPETEDISC 2, LOWSPANDSCRD 1, LOWAS 1. (3) 7 DELs of
+  146-462 bp, PASS, somlod 1.0-5.4 but somatic=0: one or two normal discordant
+  reads (DR, no split) and `ratio = t.alt/n.alt < MIN_SOMATIC_RATIO (15)` in
+  `score_somatic` -> FAILED. (4) 3 insertional translocations: two labelled as
+  MEI events (`TD/...`, `L1/L1HS/...`; the scorer collapses an me_event to one
+  INS so the junction no longer matches), one where dedup kept the reciprocal
+  row with one normal read (somatic=0, maxlod 27.3) over the somatic row (26.2).
+- **2.6.5 tandem-dup fix + 2.7.0 (2026-11-28, uncommitted; images
+  `svaba-2-6-5`, `svaba-2-7-0-r2`; runs in `/mnt/wgs/svaba_history/2026-11_265`
+  and `2026-11_270`).** RF-overlap filter now tests read overlap
+  (`rfPairGap`, `RF_OVERLAP_MIN_GAP` 10) instead of |isize| < 300. simwgs:
+  recall >= 50 bp 93.2 -> 93.9%, DUP 300-500 bp 73.6 -> 90.1%, 500-700 bp
+  61.0 -> 91.5%, +35 / -1 truth events, 0 new FP; HG008 unchanged (156/56/54);
+  6-BAM simchim run: somatic SVs seen only in the two damaged tumors 302 -> 306
+  (`~/scripts/svaba_history/simchim_cmp.py`). 2.7.0: r2c index only from kept
+  contigs (pass.somatic byte-identical to 2.6.5 on simwgs; 418 of 638,732 pass
+  rows change counts), `--contigs-from` replay (final tables byte-identical,
+  26.7 -> 21.0 CPU-h), and no `malloc_trim` under preloaded jemalloc (the
+  `__malloc_arena_thread_freeres` abort; chrY shard failed 3/3 before, passed
+  2/2 after). `test/golden.json` updated to the 2.7.0 output (suite: 88 PASS, 1 WARN).
+  Do not edit `svaba_cloud.sh` while a scatter is running from it, and do not
+  `pgrep -f`/`pkill -f` a pattern that also appears in the calling command line.
+- **2.7.1 WEAKCONTIG / Rule E (2026-11-30, uncommitted; image `svaba-2-7-1`,
+  runs in `/mnt/wgs/svaba_history/2026-11_271`, `chain.sh <dataset>`).** On the
+  sim, 60 of 61 WEAKCONTIG vetoes of true events were Rule E alone (XS/AS;
+  typical AS 318 / XS 296, MAPQ 20-30, 0 mismatches) and 59 of those had a
+  discordant cluster. `score_assembly_dscrd` now passes a row whose confidence
+  is >= 0.5 with the Rule E penalty added back (`contigConfWithoutXs`, from the
+  bps columns; exact only when contig_conf > 0). New `local_competitor` rule in
+  `SvabaRegionProcessor` (`fragmentsWithLocalCompetitor`, before secondaries
+  are stripped) zeroes the confidence of a far-placed fragment that has a
+  near-equal secondary within 1 Mb of another fragment. Refilter-only estimate
+  (no local-competitor part; `_exp/rule_e`): sim +49 truth events, 0 new FP;
+  HG008 +1 false call (chrX 4.6 Mb junction). Full scatter runs
+  agree: sim +49 / -0 truth events, FP 129 -> 129, recall >= 50 bp 93.9 ->
+  94.9%; HG008 156 TP / 58 FP / 54 FN (FP +2 records = that one junction);
+  6-BAM simchim: damaged-tumour-only somatic SVs 306 -> 306, sim-only 5,118 ->
+  5,194. `test/golden.json` updated to 2.7.1. `svaba refilter` on HG008 does
+  not reproduce the run (FP 84 vs 56 with the same binary) -- compare
+  refilter-old with refilter-new only. Scripts: `weakcontig_why.py`,
+  `weak_interchrom.py`, `weak_frag_fasta.py` in `~/scripts/svaba_history`.
+- **2.8.0 indel maxlod floor (2026-12-03, uncommitted; `/mnt/wgs/svaba_history/2026-12_280`,
+  postprocess-only rerun of the 2.7.1 raw tables).** 94 of the 129 false sim
+  call rows in 2.7.1 were indels, 84 of them carried only by the real blood
+  reads mixed into the sim tumour (1-bp homopolymer deletions, maxlod 1-3).
+  The repeat-aware error rate works; the `--lod` 1 cutoff was too low.
+  `--indel-maxlod` (default 3, `kDefaultIndelMaxlod`) in postprocess / refilter
+  / tovcf: sim false rows 129 -> 56, 3 true events lost; HG008 155/54/55. It
+  holds ~63k passing indels (germline included) out of the sim pass file. Still
+  open: six false indel rows with maxlod >= 8 within 63 bp of a true SV breakend
+  (the junction is also written as an indel). `svaba postprocess` exits with
+  "No BAMs found for ID" when no BAM with the id is present: to re-run it on a
+  bps table alone, put a copy of the contigs BAM beside it.
+- **Sim purity bug (fixed in the script 2026-12-03, BAMs not rebuilt).**
+  `sim/mix_tumor_normal.sh` used one seed for both subsamples of the blood
+  reads, so `tumor.30x.p0.8.bam` is ~24x simulated + ~11.5x real (35.5x, purity
+  0.68). Keep using the existing BAMs for comparisons with earlier runs.
+- **Strelka on the sim (2026-12-04):** `/mnt/wgs/svaba_history/_exp/strelka_bench`
+  (run locally in docker, `score_strelka_bench.sh`).
+- **Germline interchromosomal calls (open, 2026-11-30;
+  `/mnt/wgs/svaba_history/_exp/germ_ic`, `germ_interchrom.py`).** osteo7 passes
+  6,358 germline interchromosomal SV rows: 5,261 are MEI rows (2,504 events),
+  1,097 are not. Of the 1,097 only 5% match a Manta germline call; 63% have no
+  discordant read at all and 88% have >= 10 split reads with discordant < 20%
+  of split. True long-range junctions on the sim (1,185 interchromosomal or
+  > 100 kb): 0.4% fail that test (DR/SR median 0.88). The contigs are short
+  (median 293 bp) and reach a median 117 bp into the "partner". Raw reads at
+  150 sampled sites (blood): 19% have pairs bridging the two loci, 48% have
+  reads clipped on both sides of one site (an insertion), 32% clipped on one
+  side with no bridging pairs. So most are short foreign segments inserted at
+  one site, not translocations. Candidate gate, not implemented: long-range
+  junction with split >= 10 and discordant < 0.2 x split is not a
+  translocation (relabel as insertion or veto). The sim normal is the osteo
+  patient's blood and the sim tumor is 20% that blood, so the sim run cannot
+  be used as an unrelated genome.
+- Never `kill` the parent pid of a background job from a Claude shell: it is
+  the session (this killed a session on 2026-11-26).
 
 
 ## Insert-size learning (robust SD) — false-somatic bug

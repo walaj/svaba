@@ -61,17 +61,22 @@ TMP=$(mktemp -d "${OUT%.bam}.mixtmp.XXXX")
 trap 'rm -rf "$TMP"' EXIT
 RG='@RG\tID:impure_tumor\tSM:tumor\tLB:impure\tPL:ILLUMINA'
 
-sub(){  # $1=bam $2=frac $3=out  -- subsample + force a single shared RG
-  local f="$2"
+sub(){  # $1=bam $2=frac $3=out $4=seed  -- subsample + force a single shared RG
+  local f="$2" seed="$4"
   if awk -v f="$f" 'BEGIN{exit !(f>=0.9999)}'; then
     "$SAMTOOLS" addreplacerg -@ "$THREADS" -r "$RG" -o "$3" "$1"
   else
-    "$SAMTOOLS" view -@ "$THREADS" -b -s "${SEED}${f#0}" "$1" \
+    "$SAMTOOLS" view -@ "$THREADS" -b -s "${seed}${f#0}" "$1" \
       | "$SAMTOOLS" addreplacerg -@ "$THREADS" -r "$RG" -o "$3" -
   fi
 }
-log "subsampling tumor ..."  ; sub "$T" "$FT" "$TMP/t.bam"
-log "subsampling normal ..." ; sub "$N" "$FN" "$TMP/n.bam"
+# The normal is subsampled with a seed different from SEED. samtools view -s
+# keeps a read when hash(name, seed) < frac, so if the normal is itself a
+# "-s SEED.x" downsample (build_sim_panel.sh's contamination pool), reusing
+# SEED keeps frac/x of it, not frac: the "30x purity 0.8" mixes built before
+# this fix are really ~24x tumor + ~11.5x normal (purity ~0.68).
+log "subsampling tumor ..."  ; sub "$T" "$FT" "$TMP/t.bam" "$SEED"
+log "subsampling normal ..." ; sub "$N" "$FN" "$TMP/n.bam" "$((SEED + 7919))"
 log "merging -> $OUT ..."
 "$SAMTOOLS" merge -@ "$THREADS" -c -f -o - "$TMP/t.bam" "$TMP/n.bam" \
   | "$SAMTOOLS" sort -@ "$THREADS" -o "$OUT" -

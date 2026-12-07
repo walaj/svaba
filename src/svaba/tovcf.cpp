@@ -80,6 +80,8 @@ struct ToVcfOpts {
   // --sv-maxlod`, so the SV VCF matches the .pass bps files.
   double      sv_maxlod     = kDefaultSvMaxlod;
   bool        sv_maxlod_given = false;
+  // Indel maxlod floor, as `svaba postprocess --indel-maxlod`.
+  double      indel_maxlod  = kDefaultIndelMaxlod;
 };
 
 constexpr const char* TOVCF_USAGE =
@@ -110,7 +112,8 @@ constexpr const char* TOVCF_USAGE =
 "        --somlod N              min INFO/SOMLOD to stamp SOMATIC flag (default 1.0)\n"
 "        --sv-maxlod N           drop SVs with maxlod < N, as postprocess does for\n"
 "                                its .pass files (written as FILTER=LOWSVLOD with\n"
-"                                --include-nonpass). Indels unaffected. [8, recommended]\n"
+"                                --include-nonpass). [8, recommended]\n"
+"        --indel-maxlod N        same for indels (FILTER=LOWINDELLOD). [3, recommended]\n"
 "        --include-nonpass       include records with FILTER != PASS\n"
 "        --dedup                 re-run legacy interval-tree dedup on input\n"
 "\n"
@@ -131,6 +134,7 @@ constexpr int OPT_DEDUP           = 2006;
 constexpr int OPT_PLAIN           = 2007;
 constexpr int OPT_SOMLOD          = 2008;
 constexpr int OPT_SV_MAXLOD       = 2009;
+constexpr int OPT_INDEL_MAXLOD    = 2010;
 
 const struct option LONGOPTS[] = {
   { "help",            no_argument,       nullptr, 'h' },
@@ -148,6 +152,7 @@ const struct option LONGOPTS[] = {
   { "plain",           no_argument,       nullptr, OPT_PLAIN },
   { "somlod",          required_argument, nullptr, OPT_SOMLOD },
   { "sv-maxlod",       required_argument, nullptr, OPT_SV_MAXLOD },
+  { "indel-maxlod",    required_argument, nullptr, OPT_INDEL_MAXLOD },
   { nullptr, 0, nullptr, 0 }
 };
 
@@ -201,6 +206,17 @@ ToVcfOpts parse_cli(int argc, char** argv) {
           std::exit(EXIT_FAILURE);
         }
         o.sv_maxlod_given = true;
+        break;
+      }
+      case OPT_INDEL_MAXLOD: {
+        try {
+          o.indel_maxlod = std::stod(optarg ? optarg : "");
+        } catch (const std::exception&) {
+          std::cerr << "ERROR: --indel-maxlod expects a number (recommended: "
+                    << kDefaultIndelMaxlod << "; got '" << (optarg ? optarg : "")
+                    << "')\n";
+          std::exit(EXIT_FAILURE);
+        }
         break;
       }
       default: die = true; break;
@@ -262,6 +278,8 @@ void runToVCF(int argc, char** argv) {
     std::cerr << "svaba tovcf: --sv-maxlod not given; using the recommended "
               << "SV maxlod cutoff of " << kDefaultSvMaxlod
               << " (lower = more sensitive, higher = more specific)\n";
+  std::cerr << "svaba tovcf: indel maxlod cutoff = " << o.indel_maxlod
+            << " (--indel-maxlod; recommended " << kDefaultIndelMaxlod << ")\n";
 
   if (o.verbose > 0) {
     std::cerr << "svaba tovcf:\n"
@@ -399,35 +417,53 @@ void runToVCF(int argc, char** argv) {
   //
   // `nopass=true` in the ctor tells VCFFile to RETAIN non-PASS rows while
   // parsing; whether they're emitted is a separate decision controlled by
-  // `include_nonpass`. We always ingest everything from disk so the knob
-  // surface below can choose later.
+  // `include_nonpass`. With --include-nonpass or --dedup everything is
+  // ingested; otherwise `lean_load` drops, from the raw line, the non-PASS
+  // rows no writer would use (a 5.1M-row table needed ~28 GB without it).
   //
   // `skip_dedup_in_ctor` is set from the --dedup flag (default on): the
   // ctor runs deduplicate() internally, and we need skip_dedup=true to
   // be in effect BEFORE that call fires. Passing it through the ctor
   // param gets that ordering right in one place.
   const bool skip_internal_dedup = !o.dedup;
-  VCFFile vcf(o.input_file, o.analysis_id, sc, base_header,
-              /*nopass=*/true,
-              /*verbose=*/o.verbose > 0,
-              /*skip_dedup_in_ctor=*/skip_internal_dedup);
 
-  vcf.qual_mode         = o.qual_mode;
-  vcf.sv_format         = o.always_bnd ? SvFormat::BND_ALWAYS
+  auto set_knobs = [&](VCFFile& v) {
+    v.qual_mode         = o.qual_mode;
+    v.sv_format         = o.always_bnd ? SvFormat::BND_ALWAYS
                                        : SvFormat::SYMBOLIC_WHEN_OBVIOUS;
-  vcf.include_nonpass   = o.include_nonpass;
-  vcf.somatic_threshold = o.somlod_cutoff;
-  vcf.sv_maxlod         = o.sv_maxlod;
-  vcf.ref_genome        = o.reference.empty() ? nullptr : &ref;
-  // vcf.skip_dedup is already set from the ctor param above.
+    v.include_nonpass   = o.include_nonpass;
+    v.somatic_threshold = o.somlod_cutoff;
+    v.sv_maxlod         = o.sv_maxlod;
+    v.indel_maxlod      = o.indel_maxlod;
+    v.ref_genome        = o.reference.empty() ? nullptr : &ref;
+  };
 
-  // ---- 5. Emit --------------------------------------------------------
   if (o.verbose > 0) {
     std::cerr << "...writing SV VCF -> "    << o.sv_out    << "\n"
               << "...writing indel VCF -> " << o.indel_out << "\n";
   }
-  vcf.writeSvsSingleFile   (o.sv_out,    o.gzip, hdr);
-  vcf.writeIndelsSingleFile(o.indel_out, o.gzip, hdr);
+
+  if (skip_internal_dedup) {
+    // Default path (2.6.2): one pass, rows are formatted and freed as they
+    // are read; nothing but the SV text lines and MEI rows is held.
+    VCFFile vcf;
+    vcf.analysis_id = o.analysis_id;
+    vcf.verbose     = o.verbose > 0;
+    set_knobs(vcf);
+    vcf.convertStreaming(o.input_file, sc, base_header,
+                         o.sv_out, o.indel_out, o.gzip, hdr);
+  } else {
+    // --dedup: the legacy interval-tree dedup needs every row in memory
+    // (~5.5 kB per row).
+    VCFFile vcf(o.input_file, o.analysis_id, sc, base_header,
+                /*nopass=*/true,
+                /*verbose=*/o.verbose > 0,
+                /*skip_dedup_in_ctor=*/false,
+                /*lean_load=*/false);
+    set_knobs(vcf);
+    vcf.writeSvsSingleFile   (o.sv_out,    o.gzip, hdr);
+    vcf.writeIndelsSingleFile(o.indel_out, o.gzip, hdr);
+  }
 
   if (o.verbose > 0) {
     std::cerr << "svaba tovcf: done.\n";

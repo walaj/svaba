@@ -1,6 +1,10 @@
 #pragma once
 
 #include <set>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include "SeqLib/BamRecord.h"
 //#include <atomic>
 
 #include "SeqLib/BWAIndex.h"
@@ -29,6 +33,17 @@ struct AnnoRegion : public SeqLib::GenomicRegion {
     : SeqLib::GenomicRegion(c, p1, p2, s), label(std::move(lab)) {}
   std::string label;
 };
+
+#include "SvabaAssemblerConfig.h"
+namespace svaba {
+// Name prefix of every contig assembled in one window, e.g.
+// c_fermi_chr12_18000000_18025000; a contig is <prefix>_<N>C.
+inline std::string contigWindowPrefix(const SeqLib::GenomicRegion& region,
+                                      const SeqLib::BamHeader& header) {
+  return std::string("c_") + kAssemblerTag + "_" + region.ChrName(header) + "_" +
+    std::to_string(region.pos1) + "_" + std::to_string(region.pos2);
+}
+}
 
 class SvabaSharedConfig {
   
@@ -79,6 +94,11 @@ class SvabaSharedConfig {
   // mobile-element consensus k-mer index (MEI recognition); null with --no-mei.
   // Built once in run_svaba before the workers start, read-only afterwards.
   std::shared_ptr<const svaba::MobileElementIndex> me_index;
+
+  // --contigs-from: contig alignment records of an earlier run, keyed by the
+  // assembly-window prefix of the contig name. Loaded once in run_svaba,
+  // read-only afterwards; null when the option is off.
+  std::shared_ptr<const std::unordered_map<std::string, SeqLib::BamRecordPtrVector>> contig_store;
 
   SeqLib::GRC           germline_svs;
 

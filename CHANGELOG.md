@@ -29,7 +29,148 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - If svaba is built from a non-git source tree, the commit shows as
   `unknown` and `--version` prints only the semantic version.
 
+## [2.8.0] - 2026-12-03
+
+### Added
+- `svaba postprocess --indel-maxlod X` (default 3), also on `svaba refilter`
+  and `svaba tovcf`: passing indels with `maxlod` below the cutoff are left
+  out of the `.pass` / `.pass.somatic` tables, the r2c `pass_cnames` table and
+  the indel VCF (written with `FILTER=LOWINDELLOD` under `--include-nonpass`).
+  They stay `PASS` in the raw and dedup tables, like the `--sv-maxlod` floor.
+  Applies to germline and somatic indels; `--indel-maxlod 1` gives the 2.7.1
+  call set. Measured by re-running postprocess on the 2.7.1 tables: 10,917-SV
+  simulation false call rows 129 -> 56 with 3 true events lost (precision
+  98.9% -> 99.5%); HG008 156/58/54 -> 155/54/55 (TP/FP/FN).
+
+### Fixed
+- `sim/mix_tumor_normal.sh` subsampled the normal reads for the tumour mix
+  with the same seed used to build the pool it draws from, so the mix got more
+  normal reads than asked (the "30x, 80% purity" tumour is about 35.5x at 68%).
+  The normal now uses a different seed. Existing simulated BAMs were not rebuilt.
+
 ## [Unreleased]
+
+## [2.7.1] - 2026-11-30
+
+### Changed
+- `WEAKCONTIG` for assembly + discordant SVs (ASDIS): a near-equal second
+  placement of a contig fragment (Rule E, XS/AS > 0.8) no longer vetoes the
+  call on its own. The discordant cluster joins the same two loci
+  independently of the contig placement, and both ends already need
+  MAPQ >= 10. The veto stays when the other rules (indels, mismatches, low
+  AS) bring the confidence under 0.5 by themselves, on a dead tie (XS == AS),
+  and for assembly-only, indel and mobile-element rows. The decision is
+  rebuilt from the `contig_conf`, `as` and `sub` columns, so `svaba refilter`
+  gives the same result.
+- New contig-alignment rule: when a fragment placed far from the rest of its
+  contig (other chromosome or > 1 Mb) has a near-equal secondary placement
+  within 1 Mb of another fragment, its confidence is set to 0
+  (`local_competitor`): the long-range junction has a local explanation.
+  Uses the secondaries BWA already reports (>= 90% of the score, up to 10).
+
+## [2.7.0] - 2026-11-28
+
+### Added
+- `svaba run --contigs-from BAM`: reuse the contigs and their genome
+  alignments from the `contigs.bam` of an earlier run instead of assembling
+  and aligning them again. Reads are still walked, error-corrected, aligned
+  to the contigs and scored, so this is for re-running after changes
+  downstream of assembly (filters, scoring, read crediting). The reference
+  sequence table must match; inputs, regions, read filtering and error
+  correction are assumed unchanged. `svaba_cloud.sh --contigs-from-gcs URL`
+  (`{part}` = shard number) does the same per worker.
+
+### Fixed
+- `malloc_trim()` is no longer called when jemalloc is loaded with
+  `LD_PRELOAD` on a binary built without `SVABA_USE_JEMALLOC` (checked at
+  run time). Suspected cause of the occasional `Fatal glibc error: malloc
+  assertion failure in __malloc_arena_thread_freeres` abort at the end of a
+  run on the cloud workers.
+
+### Changed
+- The read-to-contig index is built only from the contigs svaba keeps (at
+  least 1.2x read length and with a genome alignment), i.e. exactly the
+  contigs in `contigs.bam`. Shorter or unaligned contigs used to be in the
+  index although no breakpoint is ever built from them. A contig with no
+  genome alignment is now dropped before an (empty) AlignedContig is made.
+
+## [2.6.5] - 2026-11-28
+
+### Fixed
+- Small tandem duplications (about 300-700 bp) lost their discordant
+  evidence. The read filter for "outward-facing pairs that are really
+  overlapping short fragments" tested `|isize| < max(200, 2*readlen)`, which
+  also matches the everted pairs of a tandem duplication up to about
+  (fragment length + 300) bp. It now tests the overlap directly: an
+  outward-facing same-chromosome pair is dropped only when its two reads are
+  less than 10 bp apart on the reference (`RF_OVERLAP_MIN_GAP`; mate end from
+  the `MC` tag, else mate start + read length, which errs toward dropping).
+
+## [2.6.4] - 2026-11-26
+
+### Fixed
+- Mobile-element events: the DUPREADS gate now counts distinct split-read
+  starts over all rows of an event when support is pooled, so a junction
+  that credited 0-1 reads itself is no longer vetoed as DUPREADS.
+
+## [2.6.3] - 2026-11-26
+
+### Changed
+- `svaba postprocess` sorts the bps and discordant tables within a memory
+  budget, like sort(1): rows are held in memory up to the budget, beyond it
+  sorted runs go to temp files beside the outputs
+  (`${ID}.postprocess.*.run*.tmp.gz`, removed afterwards) and are merged.
+  Output is byte-identical whatever the budget. Before, the whole table was
+  held in memory (5.5 GB for 8.6M rows) and the largest table a machine could
+  postprocess was set by its RAM.
+- A failed bps / discordant step now ends with an error message and exit 1
+  (it used to abort on an uncaught exception); write errors (disk full) are
+  detected.
+
+### Added
+- `svaba postprocess --table-mem SIZE` (e.g. `4G`; default 40% of available
+  memory; `SVABA_TABLE_MEM` for `svaba refilter`).
+
+## [2.6.2] - 2026-11-26
+
+### Changed
+- `svaba tovcf` is now a single streaming pass (`VCFFile::convertStreaming`):
+  each bps row is parsed, formatted and freed. Indel records are written as
+  they are read; SV records are held as finished text lines and sorted at the
+  end (a pair's second record sits at the mate position); rows of a
+  mobile-element event are held until the event is complete. The 7-BAM
+  whole-genome table (5.1M rows) takes 0.5 GB and 2m16s (2.6.1: 8.2 GB;
+  2.6.0: ~28 GB). `--include-nonpass` no longer needs the table in memory.
+  Input that is not coordinate-sorted is detected and converted with the
+  indel lines held and sorted. `--dedup` keeps the old in-memory path.
+- Record order: ties at one position are in input order; in the indel VCF
+  the chromosome blocks follow the input (bps) order, which differs from
+  BAM-header order only among non-standard contigs.
+- `<INS:ME>` records no longer depend on the order of an event's rows: with
+  several equally long transduction candidates (or equal poly-A runs) the
+  best-supported row (PASS, maxlod) decides. Before, the choice followed
+  hash-map order. 21 of the osteo7 MEI records changed SVLEN/TRANSDUCTION;
+  the MEI simulation scores the same.
+
+## [2.6.1] - 2026-11-26
+
+### Fixed
+- `svaba tovcf` no longer builds a BreakPoint for every row of the input.
+  Without `--include-nonpass` (and without `--dedup`), non-PASS rows that no
+  writer uses are dropped from the raw line; non-PASS rows carrying an
+  `me_event` are kept (they feed their event's `<INS:ME>` record). A
+  5.1M-row, 7-BAM whole-genome table needed ~28 GB before and 8.2 GB now.
+  Same records as before; the order of records at the same position and the
+  ID of a few records (32-bit id collisions with dropped rows) can differ.
+
+### Added
+- Low-memory stop: `svaba tovcf` and the `svaba postprocess` bps sort check
+  `MemAvailable` while loading and exit with a message when it falls under
+  max(1 GB, 5% of RAM), instead of thrashing a machine that has no swap.
+  `SVABA_MEM_FLOOR_MB` sets the floor (0 = off).
+- `scripts/svaba_cloud.sh --merge` runs postprocess and tovcf under a memory
+  cap (`--merge-mem-gb N`, default 85% of RAM; systemd scope, else
+  `ulimit -v`) and stops with a message when a step fails.
 
 ## [2.6.0] - 2026-11-25
 

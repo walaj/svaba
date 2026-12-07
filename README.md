@@ -224,6 +224,45 @@ distributions.
 `tracks/` (ENCODE, high-runtime regions, manual curations, simple repeats,
 non-standard contigs, low-mappability). See `tracks/README.md` for the recipe.
 
+## Cloud scatter-gather (GCP)
+
+`scripts/svaba_cloud.sh` splits a whole-genome run into shards, runs each on its
+own short-lived VM, and merges the results. You need a worker image with svaba
+on the PATH (`scripts/build_svaba_image.sh`), a data disk holding the BAMs and
+reference (attached read-only to every worker), and a bucket for outputs.
+
+```bash
+B=gs://my-bucket/my_run
+
+# 1. Once: learn insert sizes, so each shard skips that step
+svaba run --learn-only --bam-params params.tsv -t T.bam -n N.bam -G ref.fa
+gsutil cp params.tsv $B/
+
+# 2. Scatter + gather. Everything after -- is your normal `svaba run`
+#    command; the script adds -k (the shard's region) and -a.
+scripts/svaba_cloud.sh --id my_run --data-disk my-data-disk --bucket $B \
+  --image svaba-worker-image --machine c2d-highcpu-16 --mount-point /mnt/data \
+  --chunk-mb 50 --max-concurrent 20 --spot --max-hours 4 \
+  --bam-params-gcs $B/params.tsv --merge \
+  -- svaba run -t /mnt/data/T.bam -n /mnt/data/N.bam -G /mnt/data/ref.fa -p 16
+```
+
+- **Scatter:** up to `--max-concurrent` VMs run at once; each deletes itself when
+  its shard finishes or fails, and GCP deletes it after `--max-hours` regardless.
+  Shards come from `--chunk-mb`, `--partitions`, or `--regions-file` (one
+  `chr:start-end` per line).
+- **Gather (`--merge`):** downloads every shard's outputs to
+  `my_run_cloud_merge/`, concatenates them, then runs `svaba postprocess` and
+  `svaba tovcf`. Needs `svaba` and `samtools` locally.
+- **Failed or preempted shards:** the script lists them and does not merge.
+  Re-run the same command with `--resume` to launch only the missing shards;
+  with none missing, `--resume --merge` just does the gather.
+- **Progress page:** `scripts/svaba_cloud_status.py --id my_run --bucket $B
+  --regions-file FILE --serve 8765` (add `--upload` for a private copy in the
+  bucket).
+
+`scripts/svaba_cloud.sh --help` lists every option.
+
 ## Recipes
 
 **Germline-only.** Raise the mate-lookup threshold so only larger discordant

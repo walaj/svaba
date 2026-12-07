@@ -317,6 +317,10 @@ public:
   // computed (e.g. refilter without a live splitCoverage), which disables the
   // gate. Not emitted to bps.txt (live-only), so no schema change.
   int nsplit_starts = -1;
+  // The start positions behind nsplit_starts (live-only). Kept so that rows of
+  // one mobile-element event, whose split support is pooled, can pool these
+  // too: the DUPREADS gate must look at the event's reads, not one junction's.
+  std::unordered_set<int> split_start_set;
 
   GenomicRegion BreakEndAsGenomicRegionLeft() const;
   

@@ -5,6 +5,21 @@
   #include <malloc.h>
 #endif
 
+#if defined(__GLIBC__) && !defined(SVABA_USE_JEMALLOC)
+#include <dlfcn.h>
+// True when glibc's malloc is the allocator in use. A binary built without
+// SVABA_USE_JEMALLOC can still be run with jemalloc via LD_PRELOAD (the cloud
+// workers do); calling glibc's malloc_trim() from every worker thread then
+// drives glibc's arena code although no memory comes from it, and runs ended
+// with "Fatal glibc error: malloc assertion failure in
+// __malloc_arena_thread_freeres" at thread exit (2 of 128 shards, then 3 of 3
+// tries on a short chrY shard). jemalloc exports mallctl; glibc does not.
+static bool glibcMallocInUse() {
+  static const bool glibc = (dlsym(RTLD_DEFAULT, "mallctl") == nullptr);
+  return glibc;
+}
+#endif
+
 // Build a new BamHeader that prepends an @HD line (with the given sort order)
 // to the @SQ block of `src`. Avoids SeqLib::BamHeader::AsString(), which
 // blindly dereferences h->text; in modern htslib that field is lazy and is
@@ -149,7 +164,8 @@ void svabaThreadUnit::clear() {
   // can't trim jemalloc-held memory and only drags glibc's arena
   // machinery into every flush. jemalloc reclaims via its own
   // dirty_decay_ms / background_thread instead.
-  malloc_trim(0);
+  if (glibcMallocInUse())
+    malloc_trim(0);
 #endif
 }
 
@@ -173,7 +189,8 @@ void svabaThreadUnit::flush() {
   // can't trim jemalloc-held memory and only drags glibc's arena
   // machinery into every flush. jemalloc reclaims via its own
   // dirty_decay_ms / background_thread instead.
-  malloc_trim(0);
+  if (glibcMallocInUse())
+    malloc_trim(0);
 #endif
 }
 

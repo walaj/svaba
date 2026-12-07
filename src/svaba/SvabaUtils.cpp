@@ -2,6 +2,9 @@
 
 #include <iomanip>
 #include <filesystem>  // C++17
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
 namespace fs = std::filesystem;
 
 namespace svabaUtils {
@@ -575,3 +578,40 @@ void checkHeaderCompatibility(const std::map<std::string, std::string>& bams,
 
   
 } // end namespace svabaUtils
+
+namespace svabaUtils {
+
+long long memInfoKb(const char* key) {
+  std::ifstream mi("/proc/meminfo");
+  if (!mi) return -1;
+  const std::string want = std::string(key) + ":";
+  std::string k, rest;
+  long long val;
+  while (mi >> k >> val) {
+    std::getline(mi, rest);
+    if (k == want) return val;
+  }
+  return -1;
+}
+
+void requireMemHeadroom(const char* what, size_t n_loaded) {
+  static const long long floor_kb = [] {
+    if (const char* e = std::getenv("SVABA_MEM_FLOOR_MB"))
+      return std::atoll(e) * 1024;
+    const long long total = memInfoKb("MemTotal");
+    return std::max<long long>(1024 * 1024, total > 0 ? total / 20 : 0);
+  }();
+  if (floor_kb <= 0) return;
+  const long long avail = memInfoKb("MemAvailable");
+  if (avail < 0 || avail >= floor_kb) return;
+  std::cerr << "\nERROR: " << what << ": stopping before the machine runs out of memory.\n"
+            << "  " << n_loaded << " rows loaded; MemAvailable " << avail / 1024
+            << " MB is under the " << floor_kb / 1024 << " MB floor (MemTotal "
+            << memInfoKb("MemTotal") / 1024 << " MB).\n"
+            << "  This step holds its input in memory. Use a machine with more RAM, or a\n"
+            << "  smaller input (for tovcf: the .bps.sorted.dedup.pass.txt.gz file).\n"
+            << "  SVABA_MEM_FLOOR_MB=<MB> changes the floor; 0 turns this check off.\n";
+  std::exit(EXIT_FAILURE);
+}
+
+} // namespace svabaUtils

@@ -162,6 +162,7 @@ struct VCFEntry {
   // VCFFile::sv_maxlod (only reached with --include-nonpass): FILTER is
   // written as LOWSVLOD instead of bp->confidence.
   bool        below_sv_maxlod = false;
+  bool        below_indel_maxlod = false;  // same, indels: LOWINDELLOD
 
   // SvABA v8: one symbolic <INS:ME:...> record per mobile-element insertion
   // (bps me_event), built by writeSvsSingleFile from the event's best row.
@@ -234,13 +235,20 @@ struct VCFFile {
   // BEFORE the internal `deduplicate()` call fires, so no dedup runs
   // on input that was already deduped upstream (the `svaba tovcf` path).
   // Default false keeps backward-compat with run_svaba and refilter.
+  //
+  // `lean_load` = true (tovcf without --include-nonpass, dedup skipped): a
+  // non-PASS row that no writer can use is dropped from the raw line, before
+  // a BreakPoint (~5.5 kB) is built for it. Kept: non-PASS rows with an
+  // me_event (they feed the <INS:ME> record of their event). Output is
+  // identical; a genome-wide multi-sample table is ~75% non-PASS rows.
   VCFFile(std::string              file,
           std::string              id,
           const SvabaSharedConfig& sc,
           const VCFHeader&         vheader,
           bool                     nopass,
           bool                     verbose,
-          bool                     skip_dedup_in_ctor = false);
+          bool                     skip_dedup_in_ctor = false,
+          bool                     lean_load = false);
 
   std::string filename;
   std::string analysis_id;
@@ -267,6 +275,8 @@ struct VCFFile {
   // LOWSVLOD under include_nonpass. Default -inf keeps run_svaba/refilter
   // unchanged; `svaba tovcf` sets it (default kDefaultSvMaxlod = 8).
   double   sv_maxlod = -std::numeric_limits<double>::infinity();
+  // Same for indels (`--indel-maxlod`, FILTER LOWINDELLOD).
+  double   indel_maxlod = -std::numeric_limits<double>::infinity();
 
   // Reference FASTA (faidx-indexed), set by `svaba tovcf -G`. Needed for
   // the REF base of every SV record: left-shifting through microhomology and
@@ -310,4 +320,30 @@ struct VCFFile {
   void writeIndelsSingleFile(const std::string&       path,
                              bool                     gzip,
                              const SeqLib::BamHeader& header) const;
+
+  // `svaba tovcf` without --dedup: bps file -> the two VCFs in one pass,
+  // without holding the table. Each row is parsed, formatted and freed.
+  //   indels: written as read (the bps file is coordinate-sorted, one record
+  //           per row at pos1). Chromosome blocks come out in input order.
+  //   SVs:    a pair's second record sits at the mate position, so finished
+  //           lines (not BreakPoints) are held and sorted by (chr, POS, input
+  //           order) at the end.
+  //   MEIs:   rows with an me_event are held as parsed rows until the end,
+  //           when each event becomes one <INS:ME> record.
+  // Input that is not coordinate-sorted is detected; the pass is then redone
+  // with the indel lines held and sorted too. Uses the knobs set on this
+  // object (include_nonpass, qual_mode, sv_format, somatic_threshold,
+  // sv_maxlod, ref_genome, verbose). Memory: ~SV records as text + MEI rows.
+  void convertStreaming(const std::string&       bps_file,
+                        const SvabaSharedConfig& sc,
+                        const VCFHeader&         vheader,
+                        const std::string&       sv_path,
+                        const std::string&       indel_path,
+                        bool                     gzip,
+                        const SeqLib::BamHeader& header);
+
+private:
+  bool streamPass(const std::string& bps_file, const SvabaSharedConfig& sc,
+                  const std::string& sv_path, const std::string& indel_path,
+                  bool gzip, const SeqLib::BamHeader& header, bool stream_indels);
 };

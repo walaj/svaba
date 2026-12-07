@@ -72,6 +72,7 @@ namespace opt {
 
   // SV maxlod floor for the .pass bps files (as `svaba postprocess --sv-maxlod`).
   static double sv_maxlod = kDefaultSvMaxlod;
+  static double indel_maxlod = kDefaultIndelMaxlod;
 }
 
 enum {
@@ -80,7 +81,8 @@ enum {
   OPT_LOD_SOMATIC,
   OPT_LOD_SOMATIC_DB,
   OPT_READLEN,
-  OPT_SV_MAXLOD
+  OPT_SV_MAXLOD,
+  OPT_INDEL_MAXLOD
 };
 
 
@@ -97,6 +99,7 @@ static const struct option longopts[] = {
   { "lod-somatic-dbsnp",       required_argument, NULL, OPT_LOD_SOMATIC_DB },
   { "readlen",                 required_argument, NULL, OPT_READLEN },
   { "sv-maxlod",               required_argument, NULL, OPT_SV_MAXLOD },
+  { "indel-maxlod",            required_argument, NULL, OPT_INDEL_MAXLOD },
   { NULL, 0, NULL, 0 }
 };
 
@@ -123,6 +126,7 @@ static const char *BP_USAGE_MESSAGE =
 "      --lod-somatic-dbsnp      LOD for SOMATIC at DBSnp sites. [2.0]\n"
 "      --readlen                Assumed read length when dump lacks it. [150]\n"
 "      --sv-maxlod              maxlod cutoff for SVs in the .pass files. [8, recommended]\n"
+"      --indel-maxlod           maxlod cutoff for indels in the .pass files. [3, recommended]\n"
 "\n";
 
 // parse the command line options
@@ -146,6 +150,7 @@ static void parseBreakOptions(int argc, char** argv) {
       case OPT_LOD_SOMATIC_DB:  arg >> opt::lod_somatic_db; break;
       case OPT_READLEN:         arg >> opt::readlen;        break;
       case OPT_SV_MAXLOD:       arg >> opt::sv_maxlod;      break;
+      case OPT_INDEL_MAXLOD:    arg >> opt::indel_maxlod;   break;
       default:                  die = true;                 break;
     }
   }
@@ -196,7 +201,8 @@ void runRefilterBreakpoints(int argc, char** argv) {
               << "    LOD cutoff (non-REF, at DBSNP): " << opt::lod_db << std::endl
               << "    LOD somatic cutoff:             " << opt::lod_somatic << std::endl
               << "    LOD somatic cutoff (at DBSNP):  " << opt::lod_somatic_db << std::endl
-              << "    SV maxlod cutoff (pass files):  " << opt::sv_maxlod << std::endl;
+              << "    SV maxlod cutoff (pass files):  " << opt::sv_maxlod << std::endl
+              << "    Indel maxlod cutoff (pass files): " << opt::indel_maxlod << std::endl;
   }
 
   if (!SeqLib::read_access_test(opt::input_file)) {
@@ -419,7 +425,7 @@ void runRefilterBreakpoints(int argc, char** argv) {
   }
 
   // ---- sort / dedup / filter: identical to `svaba postprocess` phase 3 ----
-  sortDedupFilterBpsFiles(opt::analysis_id, opt::verbose, opt::sv_maxlod);
+  sortDedupFilterBpsFiles(opt::analysis_id, opt::verbose, opt::sv_maxlod, opt::indel_maxlod);
 
   if (opt::verbose > 0) {
     std::cerr << "...refilter done. Convert to VCF with:\n"

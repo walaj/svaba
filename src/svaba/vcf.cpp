@@ -25,9 +25,11 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -39,6 +41,7 @@
 
 #include "BreakPoint.h"
 #include "SvabaOptions.h"
+#include "SvabaUtils.h"
 
 // ---------------------------------------------------------------------------
 // File-local constants and helpers.
@@ -521,7 +524,7 @@ std::string VCFEntry::toFileString(const SeqLib::BamHeader& header,
       << getRefString()          << sep
       << getAltString(header)    << sep
       << qual_str                << sep
-      << (below_sv_maxlod ? "LOWSVLOD" : bp->confidence) << sep
+      << (below_sv_maxlod ? "LOWSVLOD" : below_indel_maxlod ? "LOWINDELLOD" : bp->confidence) << sep
       << info                    << sep
       << (bp->svtype == SVType::INDEL ? kIndelFormat : kSvFormat);
 
@@ -691,6 +694,7 @@ void populate_indel_header(VCFHeader& h) {
   h.addFilterField("LOWMAPQ",        "Assembly contig has less than MAPQ 10");
   h.addFilterField("SHORTALIGNMENT", "Matched (M) contig frag to left or right of indel < 20 bp");
   h.addFilterField("LOWLOD",         "LOD score is less than the cutoff");
+  h.addFilterField("LOWINDELLOD",    "Indel maxlod below the --indel-maxlod cutoff of svaba tovcf/postprocess (written only with --include-nonpass; the bps row itself stays PASS)");
   h.addFilterField("MULTIMATCH",     "Low MAPQ and this contig fragment maps well to multiple locations");
   h.addFilterField("LOWAS",          "Less than 80% of contig length is covered by a supporting read");
   h.addFilterField("NONVAR",         "0/0 is the most likely genotype");
@@ -741,7 +745,8 @@ VCFFile::VCFFile(std::string              file,
                  const VCFHeader&         vheader,
                  bool                     nopass,
                  bool                     m_verbose,
-                 bool                     skip_dedup_in_ctor) {
+                 bool                     skip_dedup_in_ctor,
+                 bool                     lean_load) {
 
   filename        = file;
   analysis_id     = id;
@@ -774,6 +779,19 @@ VCFFile::VCFFile(std::string              file,
   // Skip the first row — it's the column header emitted by BreakPoint::header().
   std::getline(infile, line, '\n');
 
+  // 0-based tab-delimited field of a bps row (empty view if absent).
+  auto tab_field = [](const std::string& l, int col) -> std::string_view {
+    size_t b = 0;
+    for (int i = 0; i < col; ++i) {
+      b = l.find('\t', b);
+      if (b == std::string::npos) return {};
+      ++b;
+    }
+    const size_t e = l.find('\t', b);
+    return std::string_view(l).substr(b, e == std::string::npos ? e : e - b);
+  };
+  size_t n_lean_skipped = 0, n_read = 0;
+
   int line_count = 0;
   while (std::getline(infile, line, '\n')) {
 
@@ -783,6 +801,26 @@ VCFFile::VCFFile(std::string              file,
     // BreakPoint parser will fail if any chr is unknown. Skip defensively.
     if (line.find("Unknown") != std::string::npos)
       continue;
+
+    // The kept rows are held in memory; stop cleanly rather than thrash.
+    if ((n_read++ & 0x3FFF) == 0)
+      svabaUtils::requireMemHeadroom("svaba tovcf (reading breakpoints)",
+                                     static_cast<size_t>(line_count));
+
+    // lean_load: decide from the raw line whether any writer can use this
+    // row. A non-PASS row still counts toward its contig's cap, exactly as
+    // when it was parsed and held.
+    if (lean_load) {
+      const std::string_view conf = tab_field(line, 31);
+      if (!conf.empty() && conf != "PASS") {
+        const std::string_view ev = tab_field(line, 59);
+        if (ev.empty() || ev == ".") {
+          ++cname_count[std::string(tab_field(line, 29))];
+          ++n_lean_skipped;
+          continue;
+        }
+      }
+    }
 
     // Parse one bps.txt.gz row into a heap BreakPoint. Must be shared_ptr
     // because BreakPoint is non-copyable/non-movable.
@@ -816,6 +854,9 @@ VCFFile::VCFFile(std::string              file,
     ++line_count;
   }
 
+  if (lean_load)
+    std::cerr << "...vcf - skipped " << SeqLib::AddCommas(n_lean_skipped)
+              << " non-PASS rows at load (not written without --include-nonpass)\n";
   std::cerr << "...vcf - read in "
             << SeqLib::AddCommas(indels.size())      << " indels and "
             << SeqLib::AddCommas(entry_pairs.size()) << " SVs\n";
@@ -1305,10 +1346,10 @@ static int partnered_td_length(const SeqLib::RefGenome* ref, const std::string& 
   return best;
 }
 
-static bool build_mei_record(const std::string& ev, const std::vector<const VCFEntryPair*>& grp,
+static bool build_mei_record(const std::string& ev, const std::vector<const VCFEntryPair*>& grp_in,
                              const SeqLib::BamHeader& header, const SeqLib::RefGenome* ref,
                              VCFEntry& e) {
-  if (grp.empty() || !ref) return false;
+  if (grp_in.empty() || !ref) return false;
   auto parse = [](const std::string& mi) {
     std::vector<std::string> f;
     std::stringstream ss(mi); std::string t;
@@ -1321,6 +1362,19 @@ static bool build_mei_record(const std::string& ev, const std::vector<const VCFE
     if (a.max_lod != b.max_lod) return a.max_lod > b.max_lod;
     return a.cname < b.cname;
   };
+  // Best row first, so every "first one wins" choice below (transduction
+  // source among equal-length candidates, polarity among equal poly-A runs)
+  // goes to the best-supported row and does not depend on the order the rows
+  // were read in.
+  std::vector<const VCFEntryPair*> grp = grp_in;
+  std::sort(grp.begin(), grp.end(), [&](const VCFEntryPair* x, const VCFEntryPair* y) {
+    const BreakPoint& a = *x->bp; const BreakPoint& b = *y->bp;
+    if (better(a, b)) return true;
+    if (better(b, a)) return false;
+    if (a.b1.gr.pos1 != b.b1.gr.pos1) return a.b1.gr.pos1 < b.b1.gr.pos1;
+    if (a.b2.gr.chr  != b.b2.gr.chr)  return a.b2.gr.chr  < b.b2.gr.chr;
+    return a.b2.gr.pos1 < b.b2.gr.pos1;
+  });
   // representative row (FILTER / QUAL / LODs / genotypes): best of all rows;
   // the element is named by the best element row (transduction rows don't
   // carry one)
@@ -1549,9 +1603,276 @@ void VCFFile::writeIndelsSingleFile(const std::string&       path,
   for (auto& r : rows) {
     // PASS/FILTER gate: use the confidence string as source of truth
     // (bp->pass is a stale bool; see parser note in BreakPoint.cpp).
-    if (r.bp->confidence != "PASS" && !include_nonpass)
+    const bool is_pass = (r.bp->confidence == "PASS");
+    const bool low_lod = is_pass && r.bp->max_lod < indel_maxlod;
+    if ((!is_pass || low_lod) && !include_nonpass)
       continue;
+    r.below_indel_maxlod = low_lod;
     r.somatic_threshold = somatic_threshold;
     out << r.toFileString(header, qual_mode) << '\n';
   }
+}
+
+// ===========================================================================
+// Streaming bps -> VCF (svaba tovcf, 2.6.2). See vcf.h.
+// ===========================================================================
+
+namespace {
+
+// Collects finished VCF body lines for one output file. In streaming mode a
+// line is written at once, as long as the input stays coordinate-sorted
+// (position non-decreasing within a chromosome, each chromosome one block);
+// add() returns false on the first row that breaks that. Otherwise lines are
+// held and written by finish(), sorted by (chr id, POS, arrival order).
+struct VcfLineSink {
+  struct Rec { int chr; int pos; size_t seq; std::string line; };
+
+  std::ostream* out = nullptr;
+  bool streaming = false;
+  std::vector<Rec> held;
+  size_t n = 0;
+  int cur_chr = -2, last_pos = 0;
+  std::unordered_set<int> done_chrs;
+
+  bool add(int chr, int pos, std::string&& line) {
+    ++n;
+    if (!streaming) {
+      held.push_back({chr, pos, n, std::move(line)});
+      return true;
+    }
+    if (chr != cur_chr) {
+      if (!done_chrs.insert(chr).second) return false;  // chromosome came back
+      cur_chr = chr;
+    } else if (pos < last_pos) {
+      return false;
+    }
+    last_pos = pos;
+    *out << line << '\n';
+    return true;
+  }
+
+  void finish() {
+    std::sort(held.begin(), held.end(), [](const Rec& a, const Rec& b) {
+      if (a.chr != b.chr) return a.chr < b.chr;
+      if (a.pos != b.pos) return a.pos < b.pos;
+      return a.seq < b.seq;
+    });
+    for (const auto& r : held) *out << r.line << '\n';
+    held.clear();
+    held.shrink_to_fit();
+  }
+};
+
+// 0-based tab-delimited field of a bps row (empty view if absent).
+std::string_view bps_tab_field(const std::string& l, int col) {
+  size_t b = 0;
+  for (int i = 0; i < col; ++i) {
+    b = l.find('\t', b);
+    if (b == std::string::npos) return {};
+    ++b;
+  }
+  const size_t e = l.find('\t', b);
+  return std::string_view(l).substr(b, e == std::string::npos ? e : e - b);
+}
+
+} // namespace
+
+void VCFFile::convertStreaming(const std::string&       bps_file,
+                               const SvabaSharedConfig& sc,
+                               const VCFHeader&         vheader,
+                               const std::string&       sv_path,
+                               const std::string&       indel_path,
+                               bool                     gzip,
+                               const SeqLib::BamHeader& header) {
+  filename     = bps_file;
+  skip_dedup   = true;
+  sv_header    = vheader;
+  indel_header = vheader;
+  populate_sv_header(sv_header);
+  populate_indel_header(indel_header);
+
+  if (streamPass(bps_file, sc, sv_path, indel_path, gzip, header, true))
+    return;
+  std::cerr << "...vcf - " << bps_file << " is not coordinate-sorted (expected the "
+            << ".bps.sorted.dedup.txt.gz from svaba postprocess); starting over "
+            << "with the indel records held in memory and sorted at the end\n";
+  if (!streamPass(bps_file, sc, sv_path, indel_path, gzip, header, false)) {
+    std::cerr << "vcf: conversion failed\n";
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+bool VCFFile::streamPass(const std::string& bps_file, const SvabaSharedConfig& sc,
+                         const std::string& sv_path, const std::string& indel_path,
+                         bool gzip, const SeqLib::BamHeader& header,
+                         bool stream_indels) {
+
+  igzstream infile(bps_file.c_str(), std::ios::in);
+  if (!infile) {
+    std::cerr << "Can't read file " << bps_file << " for parsing VCF\n";
+    std::exit(EXIT_FAILURE);
+  }
+  auto sv_owner    = open_vcf_out(sv_path, gzip);
+  auto indel_owner = open_vcf_out(indel_path, gzip);
+  if (!sv_owner || !indel_owner) std::exit(EXIT_FAILURE);
+
+  g_hash_avoid.clear();  // record ids restart with the pass
+
+  *sv_owner    << sv_header    << '\n';
+  *indel_owner << indel_header << '\n';
+
+  VcfLineSink sv_sink, indel_sink;
+  sv_sink.out          = sv_owner.get();
+  indel_sink.out       = indel_owner.get();
+  indel_sink.streaming = stream_indels;
+
+  std::cerr << "...vcf - reading breakpoints: " << bps_file << '\n';
+
+  const bool symbolic = (sv_format == SvFormat::SYMBOLIC_WHEN_OBVIOUS);
+
+  // One SV entry -> gate -> line. Same gate as writeSvsSingleFile: a PASS SV
+  // under --sv-maxlod counts as non-PASS (FILTER LOWSVLOD when included).
+  auto emit_sv = [&](VCFEntry& r) {
+    const bool is_pass = (r.bp->confidence == "PASS");
+    const bool low_lod = is_pass && r.bp->max_lod < sv_maxlod;
+    if ((!is_pass || low_lod) && !include_nonpass) return;
+    r.below_sv_maxlod   = low_lod;
+    r.somatic_threshold = somatic_threshold;
+    int chr, pos;
+    if (r.symbolic_rep) {
+      chr = r.mei_rep ? r.mei_chr : r.bp->b1.gr.chr;
+      pos = r.sym_pos;
+    } else {
+      const BreakEnd* be = (r.id_num == 1) ? &r.bp->b1 : &r.bp->b2;
+      chr = be->gr.chr;
+      pos = r.coords_set ? r.sym_pos : be->gr.pos1 + 1;
+    }
+    sv_sink.add(chr, pos, r.toFileString(header, qual_mode));
+  };
+
+  // One SV row -> one symbolic record or a BND pair.
+  auto emit_pair = [&](VCFEntryPair& pr) {
+    if (symbolic) {
+      const std::string kind = classify_symbolic_kind(*pr.bp);
+      if (!kind.empty() && ref_genome &&
+          set_symbolic_coords(pr.e1, header, ref_genome)) {
+        pr.e1.symbolic_rep  = true;
+        pr.e1.symbolic_kind = kind;
+        emit_sv(pr.e1);
+        return;
+      }
+    }
+    if (ref_genome)
+      set_bnd_coords(pr.e1, pr.e2, header, ref_genome);
+    emit_sv(pr.e1);
+    emit_sv(pr.e2);
+  };
+
+  // Rows of mobile-element events wait for the whole event (rows of one
+  // event are not adjacent in the file).
+  std::vector<std::shared_ptr<VCFEntryPair>> mei_rows;
+
+  // Per-contig row cap (VCF_SECONDARY_CAP). Keyed by a 64-bit hash of the
+  // contig name: one entry per contig in the file, so the names themselves
+  // would cost several hundred MB on a genome-wide table.
+  std::unordered_map<uint64_t, int> cname_count;
+  const auto cname_key = [](std::string_view c) {
+    return static_cast<uint64_t>(std::hash<std::string_view>{}(c));
+  };
+  size_t n_read = 0, n_skipped = 0, n_indel_rows = 0, n_sv_rows = 0;
+
+  std::string line;
+  std::getline(infile, line, '\n');  // column header
+
+  while (std::getline(infile, line, '\n')) {
+
+    if (line.empty() || line[0] == '#')
+      continue;
+    if (line.find("Unknown") != std::string::npos)
+      continue;
+
+    if ((n_read++ & 0x3FFF) == 0)
+      svabaUtils::requireMemHeadroom("svaba tovcf", n_read);
+
+    // A non-PASS row that will not be written is dropped from the raw line.
+    // It still counts toward its contig's cap; rows of an me_event are kept
+    // (they feed the event's <INS:ME> record).
+    if (!include_nonpass) {
+      const std::string_view conf = bps_tab_field(line, 31);
+      if (!conf.empty() && conf != "PASS") {
+        const std::string_view ev = bps_tab_field(line, 59);
+        if (ev.empty() || ev == ".") {
+          ++cname_count[cname_key(bps_tab_field(line, 29))];
+          ++n_skipped;
+          continue;
+        }
+      }
+    }
+
+    std::shared_ptr<BreakPoint> bp;
+    try {
+      bp = std::make_shared<BreakPoint>(line, &sc);
+    } catch (const std::exception& e) {
+      std::cerr << "Warning: failed to parse bps line: " << e.what() << '\n';
+      continue;
+    }
+
+    if (++cname_count[cname_key(bp->cname)] >= VCF_SECONDARY_CAP)
+      continue;
+
+    auto pr = std::make_shared<VCFEntryPair>(bp);
+
+    if (bp->svtype == SVType::INDEL) {
+      ++n_indel_rows;
+      const bool is_pass = (bp->confidence == "PASS");
+      const bool low_lod = is_pass && bp->max_lod < indel_maxlod;
+      if ((!is_pass || low_lod) && !include_nonpass)
+        continue;
+      pr->e1.below_indel_maxlod = low_lod;
+      pr->e1.somatic_threshold = somatic_threshold;
+      if (!indel_sink.add(bp->b1.gr.chr, bp->b1.gr.pos1 + 1,
+                          pr->e1.toFileString(header, qual_mode)))
+        return false;  // unsorted input: caller redoes the pass
+      continue;
+    }
+
+    ++n_sv_rows;
+    if (symbolic && bp->me_side && !bp->me_event.empty())
+      mei_rows.push_back(pr);
+    else
+      emit_pair(*pr);
+  }
+
+  // Mobile-element events: one <INS:ME> record each; rows of an event that
+  // does not yield a record are written as ordinary SV rows.
+  std::map<std::string, std::vector<const VCFEntryPair*>> mei_groups;
+  for (const auto& pr : mei_rows)
+    mei_groups[pr->bp->me_event].push_back(pr.get());
+  std::unordered_set<const VCFEntryPair*> mei_done;
+  for (const auto& [ev, grp] : mei_groups) {
+    VCFEntry e;
+    if (build_mei_record(ev, grp, header, ref_genome, e)) {
+      emit_sv(e);
+      mei_done.insert(grp.begin(), grp.end());
+    }
+  }
+  for (const auto& pr : mei_rows)
+    if (!mei_done.count(pr.get()))
+      emit_pair(*pr);
+  std::cerr << "...vcf - " << SeqLib::AddCommas(mei_rows.size())
+            << " mobile-element rows in " << SeqLib::AddCommas(mei_groups.size())
+            << " events\n";
+  mei_rows.clear();
+
+  sv_sink.finish();
+  indel_sink.finish();
+
+  if (!include_nonpass)
+    std::cerr << "...vcf - skipped " << SeqLib::AddCommas(n_skipped)
+              << " non-PASS rows (not written without --include-nonpass)\n";
+  std::cerr << "...vcf - read " << SeqLib::AddCommas(n_indel_rows) << " indel rows and "
+            << SeqLib::AddCommas(n_sv_rows) << " SV rows; wrote "
+            << SeqLib::AddCommas(indel_sink.n) << " indel records and "
+            << SeqLib::AddCommas(sv_sink.n) << " SV records\n";
+  return true;
 }

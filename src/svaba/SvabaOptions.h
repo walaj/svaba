@@ -109,8 +109,8 @@
 // `--annotation` BED + per-breakend repeat_anno/poly_a (v6 bps schema),
 // DUPREADS via unique split-read starts, hasAdapter 3'-clip fix, and assorted
 // false-somatic / SV-coordinate correctness fixes. See CHANGELOG.md.
-inline constexpr char SVABA_VERSION[] = "2.6.0";
-inline constexpr char SVABA_DATE[]    = "11/2026";
+inline constexpr char SVABA_VERSION[] = "2.8.0";
+inline constexpr char SVABA_DATE[]    = "12/2026";
 
 // from AlignmentFragment.h
 inline constexpr std::size_t MAX_CONTIG_SIZE = 5'000'000;
@@ -195,6 +195,9 @@ inline constexpr double N_R2C_MIN_MARGIN          = 0.0;
 #endif
 inline constexpr int    HOMOLOGY_FACTOR             = 4;
 inline constexpr int    MIN_SOMATIC_RATIO           = 15;
+// an outward-facing (RF) pair is dropped as an overlapping short fragment only
+// when its two reads are closer than this on the reference (see rfPairGap)
+inline constexpr int    RF_OVERLAP_MIN_GAP          = 10;
 inline constexpr int    COVERAGE_AVG_BUFF           = 10;
 
 // from DiscordantCluster
@@ -436,6 +439,10 @@ class SvabaOptions {
   // L1/Alu/SVA consensus sequences (built in, or --me-fasta) and annotated in
   // the bps me_info / me_event columns; element-side MAPQ is then not held
   // against the call. --no-mei turns recognition off entirely.
+  // --contigs-from: contigs.bam of an earlier run on the same reference;
+  // assembly and contig-to-genome alignment are taken from it instead of
+  // being redone (reads are still walked, corrected and aligned to contigs).
+  std::string contigsFrom;
   std::string meFasta;
   bool noMei = false;
   std::string germlineSvFile;
