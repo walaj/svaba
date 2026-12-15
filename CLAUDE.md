@@ -2191,6 +2191,29 @@ the costly one. So only bit 1 shipped.
   0.68). Keep using the existing BAMs for comparisons with earlier runs.
 - **Strelka on the sim (2026-12-04):** `/mnt/wgs/svaba_history/_exp/strelka_bench`
   (run locally in docker, `score_strelka_bench.sh`).
+- **BWA options + junction refinement (2026-12-15, uncommitted, under
+  CHANGELOG [Unreleased]; no version bump).** The `--bw-*` setters were dropped
+  in `ebfa450` (June 2025, by the author), so all 2.x aligned contigs with bwa
+  defaults. Now wired in `SvabaThreadUnit.cpp`; defaults = bwa's (no output
+  change, checked byte-identical on the homology sim); AS/XS divided by
+  `--bw-ms` (`normContigScore`). Homology sim: `test/simulate_hom.py` (912
+  planted DEL/DUP junctions in the 60 Mb test reference: exact homology,
+  one-mismatch extension, 80-90% blocks, SNP near junction), scorer
+  `test/score_hom.py`, sweep `test/run_hom_sweep.sh`, results
+  `/mnt/wgs/svaba_history/_exp/homsim/sweep.tsv`. Mismatch penalty b is a pure
+  threshold: imperfect homology is absorbed when the extension is longer than
+  b, a SNP within ~b bp of the junction gets clipped into a false insertion;
+  no setting fixes both. Gap open > 6 loses 31-150 bp insertions; bandwidth
+  > 100 gives WEAKCONTIG on 31-300 bp indels. `BreakPoint::refineJunction`
+  (min-mismatch junction placement; `homol` exact, new col 61 `homol_ne` /
+  `INFO/HOMSEQNE` = old alignment overlap): planted junctions fully right
+  47% -> 88%, over-extension 82% -> 0%. Left: SNP <= 4 bp from the junction
+  stays an insertion (needs >= 6 matched bases to close a gap); ~25% of block
+  junctions 40-100 bp off (not examined). 1.x scoring looked better on recall
+  only while the score-per-base filters were off (match score 2); normalized,
+  it is 95.4% vs 96.2% default. Not yet run on HG008 / the hg38 sim. bps is
+  now 61 core columns: fixed-index sample columns in `~/scripts/svaba_history`
+  (f[60], f[61]) shift by one for new runs.
 - **Germline interchromosomal calls (open, 2026-11-30;
   `/mnt/wgs/svaba_history/_exp/germ_ic`, `germ_interchrom.py`).** osteo7 passes
   6,358 germline interchromosomal SV rows: 5,261 are MEI rows (2,504 events),

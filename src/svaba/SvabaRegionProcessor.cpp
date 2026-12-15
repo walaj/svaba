@@ -1137,7 +1137,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 			       human_alignments.end());
     
     // make the AlignedContig object for this contig
-    AlignedContig ac(human_alignments, region, &sc);
+    AlignedContig ac(human_alignments, region, &sc, unit.ref_genome.get());
 
     SVABA_TRACE(ac.getContigName(), "TP5 AlignedContig: frags=" << ac.getFragCount()
                 << " global_bp=" << (ac.hasGlobalBP() ? "YES" : "NO")

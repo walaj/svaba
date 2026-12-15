@@ -85,13 +85,16 @@ Filtering:
                           Faster: fewer reads enter r2c and correction.
                           Trades away rare NM-only SV sensitivity.
 
-BWA-MEM tuning:
-      --bw-op <N>         Gap-open pen, default 32
+BWA-MEM tuning (contig-to-genome alignment; defaults are bwa mem's own.
+svaba 1.x ran with --bw-ms 2 --bw-mm 18 --bw-op 32 --bw-bw 1000. Values are
+absolute, as in bwa mem; alignment scores are divided by --bw-ms before the
+score-per-base filters):
+      --bw-op <N>         Gap-open pen, default 6
       --bw-ep <N>         Gap-ext pen, default 1
-      --bw-mm <N>         Mismatch pen, default 18
-      --bw-ms <N>         Match score, default 2
+      --bw-mm <N>         Mismatch pen, default 4
+      --bw-ms <N>         Match score, default 1
       --bw-zd <N>         Z-drop, default 100
-      --bw-bw <N>         Bandwidth, default 1000
+      --bw-bw <N>         Bandwidth, default 100
       --bw-rt <f>         Reseed trigger, default 1.5
       --bw-c3 <N>         3' clip pen, default 5
       --bw-c5 <N>         5' clip pen, default 5

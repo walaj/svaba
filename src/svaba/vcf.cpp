@@ -423,6 +423,7 @@ std::unordered_map<std::string, std::string> VCFEntry::fillInfoFields() const {
     }
 
     if (!mei_rep && !bp->homology.empty())  info["HOMSEQ"]    = bp->homology;
+    if (!mei_rep && !bp->homology_ne.empty()) info["HOMSEQNE"] = bp->homology_ne;
     if (!mei_rep && !bp->insertion.empty()) info["INSERTION"] = bp->insertion;
 
     info["NUMPARTS"] = std::to_string(bp->num_align);
@@ -650,6 +651,7 @@ void populate_sv_header(VCFHeader& h) {
   h.addInfoField("IMPRECISE", "0", "Flag",    "Imprecise structural variation");
   h.addInfoField("SECONDARY", "0", "Flag",    "SV calls comes from a secondary alignment");
   h.addInfoField("HOMLEN",    "1", "Integer", "Length of base pair identical micro-homology at event breakpoints");
+  h.addInfoField("HOMSEQNE",  "1", "String",  "Non-exact homology: the overlap of the two contig alignments at the junction when it is longer than, or differs from, the exact HOMSEQ (can include mismatches). Plus strand of breakend 1");
   h.addInfoField("MAPQ",      "1", "Integer", "Mapping quality (BWA-MEM) of this fragement of the contig (-1 if discordant only)");
   h.addInfoField("MATEMAPQ",  "1", "Integer", "Mapping quality of the partner fragment of the contig");
   h.addInfoField("MATEID",    "1", "String",  "ID of mate breakends");

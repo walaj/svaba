@@ -167,7 +167,7 @@ public:
 		       "cpos1\tcpos2\tlmatch\trmatch\tscov1\tscov2\t"
 		       "local1\tlocal2\tctglen\tflipped\t"
 		       "bp_id\tjxn_kmer\tdisc_cluster\trepeat_anno\tpoly_a\t"
-		       "matchlen1\tmatchlen2\tme_info\tme_event"
+		       "matchlen1\tmatchlen2\tme_info\tme_event\thomol_ne"
 		       );
   }
   
@@ -221,6 +221,19 @@ public:
   //            (same site, set in SvabaRegionProcessor). "" = none.
   int me_side = 0;
   std::string me_info, me_event;
+
+  // v9: junction refinement (refineJunction). `homology` is the EXACT
+  // microhomology: the junction is placed where the contig has the fewest
+  // mismatches against the two references, and the homology is the run of
+  // placements that tie. `homology_ne` keeps the alignment overlap of the two
+  // contig fragments (what `homology` was through 2.8.0, can include imperfect
+  // matches) when it differs from the exact one; empty otherwise. The
+  // alignment-ambiguity gates (HIGHHOMOLOGY, NODISC, LOWMATCHLEN) use the
+  // longer of the two, i.e. they behave as before.
+  std::string homology_ne;
+  size_t gateHomologyLen() const { return std::max(homology.length(), homology_ne.length()); }
+  void refineJunction(const AlignmentFragment* left, const AlignmentFragment* right,
+                      const SeqLib::RefGenome* ref);
   // element side was confidently placed (MAPQ >= 20): kept only if it joins
   // an unambiguous element junction's event (not serialized)
   bool me_tentative = false;
