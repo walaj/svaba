@@ -19,7 +19,8 @@
 // bav is all of the alignments of the contig to the reference
 AlignedContig::AlignedContig(BamRecordPtrVector& bav,
 			     const GenomicRegion& region, 
-			     const SvabaSharedConfig* sc_) : sc(sc_) {
+			     const SvabaSharedConfig* sc_,
+			     const SeqLib::RefGenome* ref) : ref_genome(ref), sc(sc_) {
   
   if (!bav.size())
     return;

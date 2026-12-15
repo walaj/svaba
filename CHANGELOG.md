@@ -29,6 +29,40 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - If svaba is built from a non-git source tree, the commit shows as
   `unknown` and `--version` prints only the semantic version.
 
+## [Unreleased]
+
+### Fixed
+- The `--bw-*` options (contig-to-genome BWA-MEM scoring) were parsed, shown
+  in the help and logged, but never passed to the aligner since the 2.x
+  refactor (`ebfa450`, June 2025); every 2.x release aligned contigs with
+  bwa mem's defaults whatever was given. They are applied again
+  (`SvabaThreadUnit.cpp`). Their defaults are now bwa mem's own (match 1,
+  mismatch 4, gap open 6, bandwidth 100), so output without the flags is
+  unchanged; 1.x used `--bw-ms 2 --bw-mm 18 --bw-op 32 --bw-bw 1000`.
+  Negative values (or `--bw-ms 0`) stop at startup with a message.
+- Alignment scores are divided by `--bw-ms` before the score-per-base filters
+  (`LOWAS`, the contig-confidence score density rule), which assume a match
+  score of 1. The `as1/as2/sub1/sub2` bps columns are on that scale too.
+
+### Added
+- Junction refinement (`BreakPoint::refineJunction`): an SV junction is placed
+  where the contig has the fewest mismatches against the two references, and
+  `homol` / `HOMSEQ` is the exact microhomology (the run of equally good
+  placements; a SNP inside it is tolerated). Breakend positions move with it.
+  Before, both were the overlap of the two contig alignments, which takes in
+  imperfect homology whenever the aligner's scoring lets a fragment run past
+  a mismatch. A stretch left uncovered because the aligner clipped at a SNP
+  near the junction is read as reference (not as an insertion) when at least
+  6 of its bases match with at most 1 mismatch.
+- bps column 61 `homol_ne` and `INFO/HOMSEQNE`: the alignment-overlap
+  homology, written when it differs from the exact one. The
+  `HIGHHOMOLOGY` / `NODISC` / `LOWMATCHLEN` gates use the longer of the two,
+  so filtering is as before. Scripts that read sample columns by index need
+  to shift by one.
+- `test/simulate_hom.py`, `test/score_hom.py`, `test/run_hom_sweep.sh`:
+  simulation with planted junction homology (exact, imperfect, diverged
+  blocks, SNP near the junction) and an alignment-parameter sweep.
+
 ## [2.8.0] - 2026-12-03
 
 ### Added
@@ -47,8 +81,6 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   with the same seed used to build the pool it draws from, so the mix got more
   normal reads than asked (the "30x, 80% purity" tumour is about 35.5x at 68%).
   The normal now uses a different seed. Existing simulated BAMs were not rebuilt.
-
-## [Unreleased]
 
 ## [2.7.1] - 2026-11-30
 

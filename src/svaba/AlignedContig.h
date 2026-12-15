@@ -30,7 +30,11 @@ class AlignedContig {
   // make an AlignedContig from a set of contig alignments
   AlignedContig(BamRecordPtrVector& bav,
 		const GenomicRegion& region,
-		const SvabaSharedConfig* sc_);
+		const SvabaSharedConfig* sc_,
+		const SeqLib::RefGenome* ref = nullptr);
+
+  // reference for BreakPoint::refineJunction (null = no refinement)
+  const SeqLib::RefGenome* ref_genome = nullptr;
   
   // Return as a genomic region vector
   SeqLib::GenomicRegionVector getAsGenomicRegionVector() const;

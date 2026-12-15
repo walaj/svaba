@@ -48,6 +48,24 @@ svabaThreadUnit::svabaThreadUnit(SvabaSharedConfig& sc_,
   
   // set the *shared* memory BWAIndex
   bwa_aligner = std::make_shared<SeqLib::BWAAligner>(sc.bwa_idx);
+
+  // contig-to-genome scoring (--bw-*). The setters were dropped in the 2.x
+  // refactor, so the options were parsed and logged but never applied.
+  // SetAScore multiplies every other penalty by the match score, so it goes
+  // first and the explicit values after it are absolute (as in bwa mem -A).
+  {
+    const SvabaOptions& o = sc.opts;
+    if (o.bwaMatchScore != 1)
+      bwa_aligner->SetAScore(o.bwaMatchScore);
+    bwa_aligner->SetGapOpen(o.bwaGapOpen);
+    bwa_aligner->SetGapExtension(o.bwaGapExt);
+    bwa_aligner->SetMismatchPenalty(o.bwaMismatch);   // also refills the score matrix
+    bwa_aligner->SetZDropoff(o.bwaZdrop);
+    bwa_aligner->SetBandwidth(o.bwaBandwidth);
+    bwa_aligner->SetReseedTrigger(o.bwaReseedTrigger);
+    bwa_aligner->Set3primeClippingPenalty(o.bwaClip3);
+    bwa_aligner->Set5primeClippingPenalty(o.bwaClip5);
+  }
   //bwa_aligner->allocBuffer(4096); // longest contig
 
   // load the .bai files for each bam and set parameters

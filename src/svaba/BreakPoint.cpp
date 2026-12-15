@@ -189,6 +189,9 @@ BreakPoint::BreakPoint(const SvabaSharedConfig* _sc,
   // set the insertion / homology 
   set_homologies_insertions();
 
+  // v9: place the junction exactly (needs the reference)
+  refineJunction(left, right, alc->ref_genome);
+
   // set seconary flag
   secondary = left->m_align->SecondaryFlag() ||
     right->m_align->SecondaryFlag();
@@ -429,7 +432,9 @@ std::string BreakPoint::toFileString(const BamHeader& header) const {
      << sep << b2.matchlen
     // SvABA v8: mobile-element insertion annotation (cols 59-60)
      << sep << (me_info.empty() ? "." : me_info)
-     << sep << (me_event.empty() ? "." : me_event);
+     << sep << (me_event.empty() ? "." : me_event)
+    // v9: alignment-overlap homology when it differs from the exact one (col 61)
+     << sep << (homology_ne.empty() ? "x" : homology_ne);
 
   for (const auto& [_,al] : allele)
     ss << sep << al.toFileString(svtype);
@@ -1057,6 +1062,134 @@ void BreakPoint::set_homologies_insertions() {
   }
 }
 
+// v9 junction refinement. The two contig fragments are aligned independently,
+// so where they overlap on the contig the overlap is whatever the aligner's
+// scoring let through (imperfect homology included), and where the aligner
+// clipped a fragment at a SNP near the junction the bases in between are
+// reported as an insertion. Here the junction is re-placed base by base: with
+// the left fragment covering contig [.., k) and the right one [k, ..), the cost
+// of k is the number of contig bases that mismatch the reference they are
+// assigned to (each fragment continued without gaps from its last / first
+// aligned base). The exact homology is the longest run of k at the minimum
+// cost; per the svaba convention the left breakend then sits at the right end
+// of that run and the right breakend at its left end.
+void BreakPoint::refineJunction(const AlignmentFragment* left, const AlignmentFragment* right,
+                                const SeqLib::RefGenome* ref) {
+  static const int kMaxGap = 30;      // longest uncovered stretch we try to close
+  static const int kMinGapMatch = 6;  // matched bases needed to close one (1 mismatch allowed)
+  static const int kMaxExtend = 300;
+
+  if (!ref || !left || !right || seq.empty() || b1.cpos < 0 || b2.cpos < 0)
+    return;
+  const int n = static_cast<int>(seq.length());
+  const int eL = b1.cpos;   // left fragment covers contig [.., eL)
+  const int sR = b2.cpos;   // right fragment covers contig [sR, ..)
+  if (eL <= 0 || eL > n || sR < 0 || sR >= n)
+    return;
+
+  // ungapped runs next to the junction (contig orientation)
+  auto edge_run = [](const AlignmentFragment* f, bool last) {
+    const auto cig = f->flipped ? f->m_align->GetReverseCigar() : f->m_align->GetCigar();
+    int run = 0;
+    for (const auto& c : cig)
+      if (c.Type() == 'M') { run = c.Length(); if (!last) break; }
+    return run;
+  };
+  const int runL = edge_run(left, true);
+  const int runR = edge_run(right, false);
+  const int ov = eL - sR;             // > 0 overlap, < 0 gap
+  if (ov > runL || ov > runR || -ov > kMaxGap)
+    return;
+
+  const int dL = b1.gr.strand == '+' ? 1 : -1;  // reference direction as the contig index grows
+  const int dR = b2.gr.strand == '-' ? 1 : -1;
+  const int lo_min = std::max(0, std::max(eL - runL, std::min(eL, sR) - kMaxExtend));
+  const int hi_max = std::min(n, std::min(sR + runR, std::max(eL, sR) + kMaxExtend));
+  if (lo_min >= hi_max)
+    return;
+
+  // reference bases under contig [lo_min, hi_max) for each side's ungapped continuation
+  auto fetch = [&](const BreakEnd& b, int anchor_c, int d, std::string& out) {
+    const int g_a = b.gr.pos1 + d * (lo_min - anchor_c);
+    const int g_b = b.gr.pos1 + d * (hi_max - 1 - anchor_c);
+    const int g0 = std::min(g_a, g_b), g1 = std::max(g_a, g_b);
+    if (g0 < 0) return false;
+    try {
+      out = ref->QueryRegion(sc->header.IDtoName(b.gr.chr), g0, g1);
+    } catch (...) { return false; }
+    if (static_cast<int>(out.length()) != g1 - g0 + 1) return false;
+    for (auto& ch : out) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (d < 0) SeqLib::rcomplement(out);   // now indexed by contig position - lo_min
+    return true;
+  };
+  std::string refL, refR;
+  if (!fetch(b1, eL - 1, dL, refL) || !fetch(b2, sR, dR, refR))
+    return;
+  auto mL = [&](int i) { return std::toupper(static_cast<unsigned char>(seq[i])) != refL[i - lo_min]; };
+  auto mR = [&](int i) { return std::toupper(static_cast<unsigned char>(seq[i])) != refR[i - lo_min]; };
+
+  // frame check: the aligned bases just outside the junction must agree with
+  // the reference, otherwise the coordinate model above does not hold here
+  {
+    int bad = 0, tot = 0;
+    for (int i = std::max(lo_min, std::min(eL, sR) - 12); i < std::min(eL, sR); ++i, ++tot) bad += mL(i);
+    for (int i = std::max(eL, sR); i < std::min(hi_max, std::max(eL, sR) + 12); ++i, ++tot) bad += mR(i);
+    if (tot >= 8 && bad * 4 > tot)
+      return;
+  }
+
+  // best placement over [lo, hi]
+  auto best_run = [&](int lo, int hi, int& k0, int& k1) {
+    int cost = 0;
+    for (int i = lo; i < hi; ++i) cost += mR(i);        // k = lo: right covers everything
+    int best = cost, cur0 = lo, b0 = lo, b1_ = lo, bestlen = -1;
+    std::vector<int> costs(hi - lo + 1);
+    costs[0] = cost;
+    for (int k = lo + 1; k <= hi; ++k) {
+      cost += mL(k - 1) - mR(k - 1);
+      costs[k - lo] = cost;
+      best = std::min(best, cost);
+    }
+    for (int k = lo; k <= hi; ++k) {
+      if (costs[k - lo] != best) { cur0 = k + 1; continue; }
+      if (k - cur0 > bestlen) { bestlen = k - cur0; b0 = cur0; b1_ = k; }
+    }
+    k0 = b0; k1 = b1_;
+    return best;
+  };
+
+  int lo = std::min(eL, sR), hi = std::max(eL, sR);
+  if (ov < 0) {
+    // an uncovered stretch: close it only when it reads as reference with at
+    // most one mismatch; otherwise it stays an insertion
+    int k0, k1;
+    const int m = best_run(lo, hi, k0, k1);
+    if (m > 1 || (hi - lo) - m < kMinGapMatch)
+      return;
+  }
+  // exact matches can continue past the window on either side
+  while (hi < hi_max && !mL(hi) && !mR(hi)) ++hi;
+  while (lo > lo_min && !mL(lo - 1) && !mR(lo - 1)) --lo;
+
+  int k0, k1;
+  best_run(lo, hi, k0, k1);
+  if (k1 == eL && k0 == sR)
+    return;   // the alignment was already exact
+
+  const std::string legacy = homology;   // already on side 1's forward strand
+  b1.cpos = k1;
+  b1.gr.pos1 += dL * (k1 - eL);
+  b1.gr.pos2 = b1.gr.pos1;
+  b2.cpos = k0;
+  b2.gr.pos1 += dR * (k0 - sR);
+  b2.gr.pos2 = b2.gr.pos1;
+  homology = seq.substr(k0, k1 - k0);
+  insertion.clear();
+  if (b1.gr.strand == '-' && !homology.empty())
+    SeqLib::rcomplement(homology);
+  homology_ne = (legacy != homology) ? legacy : std::string();
+}
+
 // isleft - this is the left-sided AlignmentFragment, so take the right break
 //          as the breakpoint (and vice versa)
 void BreakEnd::transferContigAlignmentData(const AlignmentFragment* f,
@@ -1081,6 +1214,9 @@ void BreakEnd::transferContigAlignmentData(const AlignmentFragment* f,
   // get alignment score
   r->GetIntTag("AS", as);
   assert(as >= 0);
+  // --bw-ms: keep AS / XS on the match-score-1 scale the gates assume
+  as  = svaba::normContigScore(as);
+  sub = svaba::normContigScore(sub);
 
   // SvABA2.0: pull the contig-alignment confidence tag. If `zc` wasn't
   // written recompute
@@ -1503,7 +1639,7 @@ void BreakPoint::score_assembly_only() {
   // < 0 means it wasn't computed live (refilter) -> gate disabled.
   else if ( num_split > 1 && nsplit_starts >= 0 && nsplit_starts <= 1 )
     confidence = "DUPREADS";
-  else if (homology.length() >= 20 && (span > 1500 || span == -1) && std::max(b1.mapq, b2.mapq) < 60)
+  else if (gateHomologyLen() >= 20 && (span > 1500 || span == -1) && std::max(b1.mapq, b2.mapq) < 60)
     confidence = "NODISC";
   else if (ctg_len > 0 && ctg_len < sc->readlen + 30)
     confidence = "TOOSHORT";
@@ -1549,7 +1685,7 @@ void BreakPoint::score_assembly_only() {
   else if (std::min(m1, m2) < 40 ||
 	   (svtype == SVType::TSI_LOCAL && std::min(m1, m2) < 100)) // not enough evidence
     confidence = "LOWMATCHLEN";    
-  else if (std::min(m1, m2) - static_cast<int>(homology.length()) < 40)
+  else if (std::min(m1, m2) - static_cast<int>(gateHomologyLen()) < 40)
     confidence = "LOWMATCHLEN";          
   else if ((/*b1.sub_n && */b1.mapq < 30) || (/*b2.sub_n && */b2.mapq < 30)) 
     confidence = "LOWMAPQ";
@@ -1561,7 +1697,7 @@ void BreakPoint::score_assembly_only() {
     confidence = "LOWQINVERSION";
   // else if ( (b1.matchlen - b1.simple < 15 || b2.matchlen - b2.simple < 15) )
   //   confidence = "SIMPLESEQUENCE";
-  else if ((int)homology.length() * HOMOLOGY_FACTOR > sc->readlen) // if homology is too high, tough to tell from mis-assemly
+  else if ((int)gateHomologyLen() * HOMOLOGY_FACTOR > sc->readlen) // if homology is too high, tough to tell from mis-assemly
     confidence = "HIGHHOMOLOGY";
   else if (min_cc < svaba::kContigConfPassThreshold) 
     confidence = "WEAKCONTIG";
@@ -3120,6 +3256,14 @@ BreakPoint::BreakPoint(const std::string& line, const SvabaSharedConfig* _sc)
                             me_side = to_int_safe(me_info.substr(sl + 1), 0);
                         }
                         i += 2;
+
+                        // v9: optional col 61 = homol_ne (':'-free)
+                        if (static_cast<size_t>(i) < tok.size() &&
+                            !is_sample_tok(tok[static_cast<size_t>(i)])) {
+                          homology_ne = tok[static_cast<size_t>(i)];
+                          if (homology_ne == "x" || homology_ne == ".") homology_ne.clear();
+                          ++i;
+                        }
                       }
                     }
                   }

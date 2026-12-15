@@ -89,7 +89,7 @@ ContigAlignScore scoreContigAlignment(const SeqLib::BamRecord& r) {
   }
   if (s.AS >= 0) {
     const int denom = std::max(s.aligned_bp, s.ref_span);
-    if (denom > 0) s.as_per_bp = static_cast<double>(s.AS) / denom;
+    if (denom > 0) s.as_per_bp = static_cast<double>(s.AS) / denom / std::max(1, g_contig_match_score);
   }
   if (s.AS >= 0 && s.XS >= 0) {
     s.as_xs_gap = s.AS - s.XS;

@@ -20,6 +20,7 @@
 #include "SeqLib/ReadFilter.h"
 #include "SeqLib/BamHeader.h"
 #include "SeqLib/BWAAligner.h"
+#include "ContigAlignmentScore.h"
 #include "SeqLib/ReadFilter.h"
 
 #include "SvabaRegionProcessor.h"
@@ -217,6 +218,15 @@ void runsvaba(int argc, char** argv) {
       SvabaOptions::printUsage();
       return;
     }
+    // contig-to-genome alignment scoring (--bw-*): check here so a bad value
+    // is a clear message at startup, not an exception in a worker thread
+    if (opts.bwaMatchScore < 1)
+      throw std::invalid_argument("--bw-ms (match score) must be >= 1");
+    if (opts.bwaMismatch < 0 || opts.bwaGapOpen < 0 || opts.bwaGapExt < 0 ||
+        opts.bwaZdrop < 0 || opts.bwaBandwidth < 0 || opts.bwaClip3 < 0 ||
+        opts.bwaClip5 < 0 || opts.bwaReseedTrigger < 0)
+      throw std::invalid_argument("--bw-* alignment parameters must be >= 0");
+    svaba::g_contig_match_score = opts.bwaMatchScore;
   }
   catch (const std::exception& e) {
     std::cerr << "ERROR: " << e.what() << "\n";

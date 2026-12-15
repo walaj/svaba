@@ -383,13 +383,15 @@ class SvabaOptions {
   std::string ecCorrectType = "f";   //s, f, or 0
   double      ecSubsample   = 0.50;
 
-  // BWA-MEM tuning
-  int   bwaGapOpen       = 32;
+  // BWA-MEM tuning for the contig-to-genome alignment. Defaults are bwa mem's
+  // own (what 2.0-2.8.0 ran with: the options were not applied there). svaba
+  // 1.x used match 2, mismatch 18, gap open 32, bandwidth 1000.
+  int   bwaGapOpen       = 6;
   int   bwaGapExt        = 1;
-  int   bwaMismatch      = 18;
-  int   bwaMatchScore    = 2;
+  int   bwaMismatch      = 4;
+  int   bwaMatchScore    = 1;
   int   bwaZdrop         = 100;
-  int   bwaBandwidth     = 1000;
+  int   bwaBandwidth     = 100;
   float bwaReseedTrigger = 1.5f;
   int   bwaClip3         = 5;
   int   bwaClip5         = 5;

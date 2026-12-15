@@ -56,6 +56,15 @@ struct ContigAlignScore {
 // Does not mutate the record.
 ContigAlignScore scoreContigAlignment(const SeqLib::BamRecord& r);
 
+// Match score the contig-to-genome aligner runs with (--bw-ms). BWA's AS / XS
+// scale with it, while every score-per-base threshold in svaba (as_per_bp,
+// the LOWAS fraction) is written for a match score of 1, so alignment scores
+// are divided by this before use. Set once at startup, before any thread runs.
+inline int g_contig_match_score = 1;
+inline int normContigScore(int s) {
+  return g_contig_match_score > 1 && s > 0 ? (s + g_contig_match_score / 2) / g_contig_match_score : s;
+}
+
 // Write the score back onto the record as integer tag `zc` in
 // milli-confidence units (round(1000 * confidence), clamped to [0, 1000]).
 // Integer tag keeps us within SeqLib's existing AddIntTag API.
