@@ -42,31 +42,29 @@ void STCoverage::addRead(const BamRecord &r, int buff) { //, bool full_length) {
     assert(e - p < 1e6); // limit on read length
     assert(r.ChrID() >= 0);
     
-    try {
-      while (p <= e) {
-	++m_map[r.ChrID()][p]; // add one to this position
-	++p;
-      }
-    } catch (std::out_of_range &oor) {
-      std::cerr << "Position " << p << " on tid " << r.ChrID()
-		<< " is greater than expected max -- skipping" << std::endl;
-      
+    const int32_t chr = r.ChrID();
+    while (p <= e) {
+      // operator[] zero-fills a new block
+      Block& blk = m_map[blockKey(chr, p)];
+      const int32_t block_end = (p | (kBlockSize - 1)); // last position in this block
+      const int32_t stop = std::min<int32_t>(e, block_end);
+      uint32_t* c = blk.data() + (p & (kBlockSize - 1));
+      for (int32_t n = stop - p + 1; n > 0; --n)
+	++*c++;
+      p = stop + 1;
     }
     
   }
 
 uint32_t STCoverage::getCoverageAtPosition(int chr, int pos) const {
 
-  auto chr_it = m_map.find(chr);
-  if (chr_it == m_map.end()) {
+  if (pos < 0) // never stored
     return 0;
-  }
-  
-  auto pos_it = chr_it->second.find(pos);
-  if (pos_it == chr_it->second.end()) {
+
+  auto it = m_map.find(blockKey(chr, pos));
+  if (it == m_map.end())
     return 0;
-  }
-  
-  return pos_it->second;
+
+  return it->second[pos & (kBlockSize - 1)];
   
 }

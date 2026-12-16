@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -21,17 +22,27 @@ namespace SeqLib {
   class BamRecord;
 }
 
-typedef std::unordered_map<int32_t,uint32_t> CovMap;
-
-/** Hold base-pair or binned coverage across an interval or genome
+/** Hold base-pair coverage across the regions a walker has read.
  *
- * Currently stores coverage as an unordered_map.
+ * Stored as dense 4096-bp blocks keyed by (chr, pos >> 12): adding a read is
+ * one hash lookup per block it touches (1-2) and then plain array increments.
+ * (Until 2.8.0 this was a hash map with one entry per covered base, i.e. two
+ * hash lookups per base of every read.) Counts are identical.
  */
 class STCoverage {
   
 private:
-  
-  std::unordered_map<int32_t, CovMap> m_map; //[chr [pos,cov] ] 
+
+  static constexpr int kBlockShift = 12;
+  static constexpr int32_t kBlockSize = 1 << kBlockShift;
+  typedef std::array<uint32_t, kBlockSize> Block;
+
+  static uint64_t blockKey(int32_t chr, int32_t pos) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(chr)) << 32) |
+      static_cast<uint32_t>(pos >> kBlockShift);
+  }
+
+  std::unordered_map<uint64_t, Block> m_map; // [(chr, block)] -> per-base counts
 
  public:
 
