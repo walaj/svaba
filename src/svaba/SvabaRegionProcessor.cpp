@@ -1226,8 +1226,11 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
       // 0.02 path) had their sequencing errors corrected by BFC and
       // now match the reference perfectly. All reads align to the
       // forward strand so no RC check is needed.
+      // memmem, not std::string::find: same exact-substring answer, but
+      // libstdc++'s find is a memchr + memcmp scan that restarts at every
+      // occurrence of the read's first base; it was ~10% of worker CPU.
       if (!seq.empty() &&
-          lregion.find(seq) != std::string::npos) {
+          memmem(lregion.data(), lregion.size(), seq.data(), seq.size()) != nullptr) {
         SVABA_READ_TRACE(i->Qname(), "R2C SKIP: perfect ref match after BFC (seq_len=" << seq.size() << ")");
         ++n_ref_match_skipped;
         continue;
