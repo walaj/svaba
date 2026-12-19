@@ -140,6 +140,7 @@ src/svaba/SvabaExtractPairs.cpp
 src/svaba/R2CDatabase.cpp
 src/svaba/LearnBamParams.cpp
 src/svaba/STCoverage.cpp
+src/svaba/JabbaCoverage.cpp
 src/svaba/SvabaModels.cpp
 ##src/svaba/Histogram.cpp
 ##src/svaba/BamStats.cpp

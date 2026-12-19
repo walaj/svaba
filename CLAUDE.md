@@ -18,6 +18,13 @@ Top-level layout:
   File-naming convention is **PascalCase** — e.g. `SvabaOptions.cpp`,
   `SvabaOutputWriter.h`. A few intentional exceptions: `refilter.cpp/h`,
   `run_svaba.cpp`, `svaba.cpp`, `threadpool.h`, `tovcf.cpp`, `vcf.cpp/h`.
+- `src/svaba/JabbaCoverage.cpp/.h` — `--jabba` binned fragment coverage for
+  JaBbA (fragCounter's counting rule, GC + mappability loess correction).
+  Counted in `svabaBamWalker::readBam` on the main read of each chunk only
+  (`jabba_on`); each read is owned by the chunk whose "core" holds its start,
+  so counts are exact-once across overlapping chunks and independent of `-p`.
+  Written at the end of `run_svaba`. Validated bin-for-bin against fragCounter
+  on HCC1954 (see CHANGELOG).
 - `src/SGA/` — String Graph Assembler sources (vendored).
 - `SeqLib/` — vendored htslib/bwa/fermi-lite wrapper used for BAM I/O,
   alignment, and assembly primitives. See "Build system" for how its flags

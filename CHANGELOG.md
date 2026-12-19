@@ -31,6 +31,25 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- `svaba run --jabba` writes `${ID}.jabba.cov.txt.gz`: binned read depth for
+  JaBbA, counted while svaba reads the BAMs, so a separate fragCounter pass is
+  not needed. Fragment-midpoint counts per bin (`--jabba-window`, default
+  1000 bp) use fragCounter's rule (forward read of each proper pair, MAPQ >= 20,
+  |TLEN| <= 10000) and match its raw counts exactly: 3,095,689 of 3,095,689
+  bins on the HCC1954 CCLE genome. Counts are corrected for GC (computed from
+  the reference) and for mappability with a robust loess fit, as fragCounter
+  does. The mappability covariate is by default the bin's own share of
+  fragments at MAPQ >= 20, so no external track is needed; `--jabba-map FILE`
+  (BED/bedGraph, chrom/start/end/score) supplies a mappability track instead,
+  which brings the corrected depth closer to fragCounter's (log-scale r 0.995
+  vs 0.969 on HCC1954, using fragCounter's own hg19 track). Columns: `seqnames start end gc map
+  tumor.reads tumor.corrected [normal.reads normal.corrected] ratio`; `ratio`
+  is tumor/normal with a normal, else the corrected tumor depth, scaled to
+  mean 1. Nothing is counted or written without the flag. A `-k` shard writes
+  coverage for its own regions only, with the bias fit made on that shard
+  (`JabbaCoverage.cpp`).
+
 ### Fixed
 - The `--bw-*` options (contig-to-genome BWA-MEM scoring) were parsed, shown
   in the help and logged, but never passed to the aligner since the 2.x

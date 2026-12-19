@@ -523,7 +523,12 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
     walker->max_cov = sc.opts.maxCov;   // wire --max-cov so the weird-coverage subsample is actually applied
     walker->get_coverage = true;
     walker->get_mate_regions = true;
+    // --jabba: count binned depth on this, the one full read of the chunk
+    walker->jabba_on = sc.jabba && !region.IsEmpty() &&
+      sc.jabba->core(region, walker->jabba_core);
+    walker->jabba_sample = JabbaCoverage::sampleOf(key);
     SeqLib::GRC bad = walker->readBam(unit);
+    walker->jabba_on = false;
     //unit.badd.Concat(bad);
 
     sc.logger.log(sc.opts.verbose > 3, false, "...finished reading, found ", bad.size(), " bad regions");

@@ -9,6 +9,7 @@
 #include "SeqLib/BamReader.h"
 #include "SeqLib/ReadFilter.h"
 #include "STCoverage.h"
+#include "JabbaCoverage.h"
 #include "SeqLib/BWAAligner.h"
 #include "DiscordantRealigner.h"
 
@@ -132,6 +133,14 @@ class svabaBamWalker: public SeqLib::BamReader {
   
   // should we subsample the learning reads?
   bool do_kmer_filtering = true;
+
+  // --jabba: when jabba_on, every record this walker reads is offered to the
+  // binned-coverage counters (JabbaCoverage::count decides whether it counts).
+  // SvabaRegionProcessor switches it on for the main read of a chunk only, not
+  // for the mate-region or distant-region lookups, so no read counts twice.
+  bool jabba_on = false;
+  int  jabba_sample = 0;
+  JabbaCoverage::Core jabba_core;
 
   // should we get the read coverage
   bool get_coverage = true;

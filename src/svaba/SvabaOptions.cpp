@@ -116,6 +116,18 @@ Output & DBs:
       --germline-sv <FILE>
                          BED of known germline SVs
       --dbsnp <VCF>       DBSNP VCF of known variants
+      --jabba             Also write binned read-depth for JaBbA
+                          (${ID}.jabba.cov.txt.gz), counted while svaba
+                          reads the BAMs: fragment-midpoint counts per bin
+                          (fragCounter's rule), GC and mappability corrected.
+                          Pass the file to `jba` as the coverage, with
+                          --field ratio. Needs a chunked run (the default).
+      --jabba-window <N>  Bin width in bp for --jabba, default 1000
+      --jabba-map <FILE>  Mappability track for --jabba (BED/bedGraph, may be
+                          gzipped: chrom, start, end, score 0-1), used as the
+                          mappability covariate. Without it, mappability is
+                          estimated per bin from the share of fragments at
+                          MAPQ >= 20.
       --dump-reads        Emit per-read debug/visualization outputs
                           (off by default; large output on deep samples).
                           Four files are produced by this flag together:
@@ -211,6 +223,9 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
     {"r2c-min-somlod", required_argument,   nullptr,  1802},
     {"bam-params", required_argument,       nullptr,  1810},
     {"learn-only", no_argument,             nullptr,  1811},
+    {"jabba",      no_argument,             nullptr,  1820},
+    {"jabba-window", required_argument,     nullptr,  1821},
+    {"jabba-map",  required_argument,       nullptr,  1822},
     {nullptr,0,nullptr,0}
   };
 
@@ -317,6 +332,10 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
       case 1811:
         o.learnOnly = true;
         break;
+
+      case 1820: o.jabba = true; break;
+      case 1821: o.jabbaWindow = std::stoi(optarg); break;
+      case 1822: o.jabbaMap = optarg; break;
 
       case '?':
       default:

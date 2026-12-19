@@ -20,6 +20,7 @@ namespace svaba { class MobileElementIndex; }
 class SvabaOptions;
 class SvabaOutputWriter;
 class DBSnpFilter;
+class JabbaCoverage;
 
 // Labeled annotation interval (e.g. a RepeatMasker / SegDup / custom BED row).
 // Carries the BED col-4 label INLINE because GRC::CreateTreeMap CoordinateSorts
@@ -101,6 +102,10 @@ class SvabaSharedConfig {
   std::shared_ptr<const std::unordered_map<std::string, SeqLib::BamRecordPtrVector>> contig_store;
 
   SeqLib::GRC           germline_svs;
+
+  // --jabba binned coverage counters; null when the option is off. Created in
+  // run_svaba before the workers start; counting is thread safe.
+  std::shared_ptr<JabbaCoverage> jabba;
 
   int readlen = -1;
   double insertsize = -1;

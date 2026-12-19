@@ -115,6 +115,10 @@ orphan transduction) with `SVLEN`, `MEINFO`, `POLYA`, `TSDLEN` and
 `${ID}.contigs.bam` holds every assembled contig; `${ID}.runtime.txt` holds
 per-region timing; `${ID}.log` is the run log.
 
+`${ID}.jabba.cov.txt.gz` (behind `--jabba`) is binned, GC- and
+mappability-corrected read depth for [JaBbA](https://github.com/mskilab-org/JaBbA),
+replacing a separate fragCounter run; see the JaBbA recipe below.
+
 Opt-in outputs (behind `--dump-reads`, can run to tens of GB on deep samples):
 `${ID}.r2c.db` (queryable SQLite of every contig + its r2c-aligned reads),
 `${ID}.corrected.bam` / `${ID}.discordant.bam` (per-read evidence streams).
@@ -280,6 +284,28 @@ svaba run -t germline.bam -p 8 --mate-min 6 -a germline_run -G ref.fa \
 svaba run -t sample.bam -k targets.bed -a exome_cap -G ref.fa
 svaba run -t sample.bam -k chr17:7,541,145-7,621,399 -a TP53 -G ref.fa
 ```
+
+**Junctions and coverage for JaBbA** from one run. `--jabba` counts fragments
+per 1 kb bin (`--jabba-window` to change) while svaba walks the BAMs, with the
+same counting rule as fragCounter, and corrects them for GC and mappability.
+JaBbA needs breakend-style junction records, hence `--always-bnd`:
+
+```bash
+svaba run -t tumor.bam -n normal.bam -G ref.fa -a sample -p 16 --jabba
+svaba postprocess -i sample -t 8 -m 4G
+svaba tovcf -i sample.bps.sorted.dedup.txt.gz -b tumor.bam -a sample \
+            --always-bnd --plain --sv-out sample.sv.bnd.vcf --indel-out /dev/null
+jba sample.sv.bnd.vcf sample.jabba.cov.txt.gz --field ratio ...
+```
+
+By default mappability is estimated per bin from the share of fragments at
+MAPQ >= 20, so no extra file is needed. `--jabba-map track.bedgraph[.gz]`
+(chrom, start, end, score 0-1) uses a mappability track instead and corrects
+low-mappability bins more completely.
+
+Run it genome-wide: the bias fit is made on the bins of that run, and bins
+outside the processed regions are `NA`. R needs the `R.utils` package to read
+the gzipped coverage file.
 
 **Non-human genome** (mouse, zebrafish, …). By default svaba assumes a human
 reference (mate lookups skip past chrY, insert-size learning samples chr1–chrY).

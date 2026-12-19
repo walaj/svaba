@@ -420,6 +420,17 @@ class SvabaOptions {
   // the path entirely for maximum efficiency.
   bool noNmSalvage = false;
 
+  // --jabba: also collect binned fragment coverage (fragCounter's counting
+  // rule) while walking the BAMs and write ${ID}.jabba.cov.txt.gz for JaBbA.
+  // Off by default: nothing is counted or written without the flag. See
+  // JabbaCoverage.h.
+  bool jabba        = false;
+  int  jabbaWindow  = 1000;  // --jabba-window, bin width in bp
+  // --jabba-map: optional external mappability track (BED/bedGraph). When
+  // empty, mappability is estimated from the BAM's own MAPQ distribution.
+  std::string jabbaMap;
+  static constexpr int jabbaMinMapq = 20;  // fragCounter's default
+
   // When false (default), reads whose corrected sequence matches the
   // original BAM sequence reuse the input BAM's CIGAR/NM for the
   // native-vs-r2c gate in splitCoverage, skipping the expensive

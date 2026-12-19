@@ -34,6 +34,7 @@
 
 #include "SvabaFileLoader.h"
 #include "SvabaOutputWriter.h"
+#include "JabbaCoverage.h"
 #include "SvabaAssemblerEngine.h"
 #include "SvabaAssemblerConfig.h"
 #include "SeqLib/BamReader.h"
@@ -599,12 +600,45 @@ void runsvaba(int argc, char** argv) {
     logger.log(true, true, "Chunk was <= 0: Reading in whole-genome at once");
   }
 
+  // --jabba: set up the binned-coverage counters over the chunks about to run
+  if (!opts.jabbaMap.empty() && !opts.jabba)
+    logger.log(true, true, "WARNING: --jabba-map has no effect without --jabba");
+  if (opts.jabba) {
+    if (regionsToRun.size() == 0) {
+      logger.log(true, true, "WARNING: --jabba needs a chunked run (--chunk-size > 0); "
+		 "no coverage will be written");
+    } else {
+      if (opts.jabbaWindow <= 0) {
+	logger.log(true, true, "ERROR: --jabba-window must be a positive number of bp");
+	exit(EXIT_FAILURE);
+      }
+      sc.jabba = std::make_shared<JabbaCoverage>(sc.header, opts.jabbaWindow,
+						 SvabaOptions::jabbaMinMapq,
+						 !opts.singleEnd);
+      sc.jabba->setRegions(regionsToRun);
+      // loadMapTrack has already said what is wrong with the file
+      if (!opts.jabbaMap.empty() && !sc.jabba->loadMapTrack(opts.jabbaMap, logger))
+	exit(EXIT_FAILURE);
+      logger.log(true, true, "--jabba: counting fragments in ", opts.jabbaWindow,
+		 " bp bins (MAPQ >= ", SvabaOptions::jabbaMinMapq, ")");
+    }
+  }
+
   // send the jobs to the queue
   logger.log(true, true, "Starting detection pipeline");
   sendThreads(regionsToRun, sc); 
 
   // close the writer
   writer.close();
+
+  // --jabba: correct and write the binned coverage
+  if (sc.jabba) {
+    bool have_normal = false;
+    for (const auto& b : opts.bams)
+      have_normal = have_normal || JabbaCoverage::sampleOf(b.first) == JabbaCoverage::NORMAL;
+    sc.jabba->write(opts.analysisId + ".jabba.cov.txt.gz", opts.refGenome,
+		    have_normal, logger);
+  }
 
   // make the VCF file
   //makeVCFs(sc);
