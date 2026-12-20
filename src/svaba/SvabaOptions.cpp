@@ -122,6 +122,9 @@ Output & DBs:
                           (fragCounter's rule), GC and mappability corrected.
                           Pass the file to `jba` as the coverage, with
                           --field ratio. Needs a chunked run (the default).
+                          With several tumor BAMs, one file per tumor
+                          (${ID}.t001.jabba.cov.txt.gz, ...), each against
+                          the pooled normals.
       --jabba-window <N>  Bin width in bp for --jabba, default 1000
       --jabba-map <FILE>  Mappability track for --jabba (BED/bedGraph, may be
                           gzipped: chrom, start, end, score 0-1), used as the

@@ -23,7 +23,8 @@ Top-level layout:
   Counted in `svabaBamWalker::readBam` on the main read of each chunk only
   (`jabba_on`); each read is owned by the chunk whose "core" holds its start,
   so counts are exact-once across overlapping chunks and independent of `-p`.
-  Written at the end of `run_svaba`. Validated bin-for-bin against fragCounter
+  One counter set per tumor BAM (one output file each when there are several),
+  normals pooled. Written at the end of `run_svaba`. Validated bin-for-bin against fragCounter
   on HCC1954 (see CHANGELOG).
 - `src/SGA/` — String Graph Assembler sources (vendored).
 - `SeqLib/` — vendored htslib/bwa/fermi-lite wrapper used for BAM I/O,

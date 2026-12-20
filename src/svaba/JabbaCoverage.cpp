@@ -308,8 +308,28 @@ void put(std::ostream& o, double x) {
 } // namespace
 
 JabbaCoverage::JabbaCoverage(const SeqLib::BamHeader& header, int window,
-			     int minmapq, bool paired)
+			     int minmapq, bool paired,
+			     const std::vector<std::string>& prefixes)
   : window_(window), minmapq_(minmapq), paired_(paired) {
+
+  std::vector<std::string> pf(prefixes);
+  std::sort(pf.begin(), pf.end());
+  bool any_tumor = false;
+  for (const auto& p : pf)
+    any_tumor = any_tumor || p.empty() || p[0] != 'n';
+  for (const auto& p : pf) {
+    if (any_tumor && !p.empty() && p[0] == 'n') {
+      have_normal_ = true;
+    } else {
+      slot_[p] = static_cast<int>(tumors_.size());
+      tumors_.push_back(p);
+    }
+  }
+  if (have_normal_)
+    for (const auto& p : pf)
+      if (!slot_.count(p))
+	slot_[p] = static_cast<int>(tumors_.size());
+  counts_.resize(tumors_.size() + (have_normal_ ? 1 : 0));
 
   const int nseq = header.NumSequences();
   chrname_.reserve(nseq);
@@ -454,8 +474,11 @@ bool JabbaCoverage::core(const SeqLib::GenomicRegion& region, Core& c) const {
   return true;
 }
 
-bool JabbaCoverage::write(const std::string& file, const std::string& ref_fasta,
-			  bool have_normal, SvabaLogger& logger) const {
+bool JabbaCoverage::write(const std::string& id, const std::string& ref_fasta,
+			  SvabaLogger& logger) const {
+
+  const bool have_normal = have_normal_;
+  const size_t nt = tumors_.size();
 
   SeqLib::RefGenome ref;
   if (!ref.LoadIndex(ref_fasta)) {
@@ -472,7 +495,8 @@ bool JabbaCoverage::write(const std::string& file, const std::string& ref_fasta,
 
   struct Row { int32_t chr; int64_t bin; };
   std::vector<Row> rows;
-  std::vector<double> gc, map, treads, nreads;
+  std::vector<double> gc, map, nreads;
+  std::vector<std::vector<double>> treads(nt);
   std::vector<uint32_t> block;
   std::vector<char> complete;
   uint32_t nblock = 0;
@@ -526,8 +550,10 @@ bool JabbaCoverage::write(const std::string& file, const std::string& ref_fasta,
 	  any_map = true;
 	}
       } else if (ok && mn >= kMinForMap) {
-	m = static_cast<double>(counts_[TUMOR][i].load(std::memory_order_relaxed) +
-				counts_[NORMAL][i].load(std::memory_order_relaxed)) / mn;
+	uint64_t pass = 0; // all BAMs pooled
+	for (const auto& cnt : counts_)
+	  pass += cnt[i].load(std::memory_order_relaxed);
+	m = static_cast<double>(pass) / mn;
 	// Treat nearly-all-unique bins as fully mappable. Without this the
 	// covariate tracks depth: a deep (amplified) bin always has a few
 	// low-MAPQ fragments and reads 0.99x, a shallow one reads exactly 1,
@@ -541,8 +567,10 @@ bool JabbaCoverage::write(const std::string& file, const std::string& ref_fasta,
       gc.push_back(g);
       map.push_back(m);
       complete.push_back(ok);
-      treads.push_back(ok ? counts_[TUMOR][i].load(std::memory_order_relaxed) : kNA);
-      nreads.push_back(ok ? counts_[NORMAL][i].load(std::memory_order_relaxed) : kNA);
+      for (size_t t = 0; t < nt; ++t)
+	treads[t].push_back(ok ? counts_[t][i].load(std::memory_order_relaxed) : kNA);
+      if (have_normal)
+	nreads.push_back(ok ? counts_[nt][i].load(std::memory_order_relaxed) : kNA);
       block.push_back(nblock + static_cast<uint32_t>(b / bins_per_block));
     }
     nblock += static_cast<uint32_t>((nbins_[chr] + bins_per_block - 1) / bins_per_block);
@@ -557,57 +585,69 @@ bool JabbaCoverage::write(const std::string& file, const std::string& ref_fasta,
   if (any_map)
     covs.push_back(&map);
 
-  std::vector<std::string> notes;
-  std::vector<double> tcor = treads, ncor = nreads;
-  correctBias(tcor, covs, block, nblock, notes);
-  meanNormalize(tcor);
+  // the normal is corrected once and shared by every tumor's file
+  std::vector<double> ncor = nreads;
   if (have_normal) {
+    std::vector<std::string> notes;
     correctBias(ncor, covs, block, nblock, notes);
     meanNormalize(ncor);
+    for (const auto& s : notes)
+      logger.log(true, true, "--jabba: normal: ", s);
   }
-  for (const auto& s : notes)
-    logger.log(true, true, "--jabba: ", s);
 
-  std::vector<double> ratio(rows.size(), kNA);
-  for (size_t i = 0; i < rows.size(); ++i) {
-    if (!have_normal)
-      ratio[i] = tcor[i];
-    else if (std::isfinite(tcor[i]) && std::isfinite(ncor[i]) && ncor[i] > 0)
-      ratio[i] = tcor[i] / ncor[i];
-  }
-  if (have_normal)
-    meanNormalize(ratio);
+  for (size_t t = 0; t < nt; ++t) {
 
-  ogzstream os;
-  svabaUtils::fopen(file, os);
-  os << "seqnames\tstart\tend\tgc";
-  if (any_map)
-    os << "\tmap";
-  os << "\ttumor.reads\ttumor.corrected";
-  if (have_normal)
-    os << "\tnormal.reads\tnormal.corrected";
-  os << "\tratio\n";
-  size_t nfinite = 0;
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const int64_t s = rows[i].bin * window_;
-    const int64_t e = std::min<int64_t>(chrlen_[rows[i].chr], s + window_);
-    os << chrname_[rows[i].chr] << '\t' << (s + 1) << '\t' << e << '\t';
-    put(os, gc[i]);
-    if (any_map) { os << '\t'; put(os, map[i]); }
-    os << '\t'; put(os, treads[i]);
-    os << '\t'; put(os, tcor[i]);
-    if (have_normal) {
-      os << '\t'; put(os, nreads[i]);
-      os << '\t'; put(os, ncor[i]);
+    const std::string file = nt == 1 ? id + ".jabba.cov.txt.gz"
+      : id + "." + tumors_[t] + ".jabba.cov.txt.gz";
+
+    std::vector<std::string> notes;
+    std::vector<double> tcor = treads[t];
+    correctBias(tcor, covs, block, nblock, notes);
+    meanNormalize(tcor);
+    for (const auto& s : notes)
+      logger.log(true, true, "--jabba: ", tumors_[t], ": ", s);
+
+    std::vector<double> ratio(rows.size(), kNA);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (!have_normal)
+	ratio[i] = tcor[i];
+      else if (std::isfinite(tcor[i]) && std::isfinite(ncor[i]) && ncor[i] > 0)
+	ratio[i] = tcor[i] / ncor[i];
     }
-    os << '\t'; put(os, ratio[i]);
-    os << '\n';
-    nfinite += std::isfinite(ratio[i]);
-  }
-  os.close();
+    if (have_normal)
+      meanNormalize(ratio);
 
-  logger.log(true, true, "--jabba: wrote ", SeqLib::AddCommas(rows.size()), " ",
-	     window_, " bp bins (", SeqLib::AddCommas(nfinite),
-	     " with a coverage value) to ", file);
+    ogzstream os;
+    svabaUtils::fopen(file, os);
+    os << "seqnames\tstart\tend\tgc";
+    if (any_map)
+      os << "\tmap";
+    os << "\ttumor.reads\ttumor.corrected";
+    if (have_normal)
+      os << "\tnormal.reads\tnormal.corrected";
+    os << "\tratio\n";
+    size_t nfinite = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int64_t s = rows[i].bin * window_;
+      const int64_t e = std::min<int64_t>(chrlen_[rows[i].chr], s + window_);
+      os << chrname_[rows[i].chr] << '\t' << (s + 1) << '\t' << e << '\t';
+      put(os, gc[i]);
+      if (any_map) { os << '\t'; put(os, map[i]); }
+      os << '\t'; put(os, treads[t][i]);
+      os << '\t'; put(os, tcor[i]);
+      if (have_normal) {
+	os << '\t'; put(os, nreads[i]);
+	os << '\t'; put(os, ncor[i]);
+      }
+      os << '\t'; put(os, ratio[i]);
+      os << '\n';
+      nfinite += std::isfinite(ratio[i]);
+    }
+    os.close();
+
+    logger.log(true, true, "--jabba: wrote ", SeqLib::AddCommas(rows.size()), " ",
+	       window_, " bp bins (", SeqLib::AddCommas(nfinite),
+	       " with a coverage value) for ", tumors_[t], " to ", file);
+  }
   return true;
 }

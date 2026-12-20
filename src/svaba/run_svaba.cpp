@@ -612,9 +612,12 @@ void runsvaba(int argc, char** argv) {
 	logger.log(true, true, "ERROR: --jabba-window must be a positive number of bp");
 	exit(EXIT_FAILURE);
       }
+      std::vector<std::string> prefixes;
+      for (const auto& b : opts.bams)
+	prefixes.push_back(b.first);
       sc.jabba = std::make_shared<JabbaCoverage>(sc.header, opts.jabbaWindow,
 						 SvabaOptions::jabbaMinMapq,
-						 !opts.singleEnd);
+						 !opts.singleEnd, prefixes);
       sc.jabba->setRegions(regionsToRun);
       // loadMapTrack has already said what is wrong with the file
       if (!opts.jabbaMap.empty() && !sc.jabba->loadMapTrack(opts.jabbaMap, logger))
@@ -632,13 +635,8 @@ void runsvaba(int argc, char** argv) {
   writer.close();
 
   // --jabba: correct and write the binned coverage
-  if (sc.jabba) {
-    bool have_normal = false;
-    for (const auto& b : opts.bams)
-      have_normal = have_normal || JabbaCoverage::sampleOf(b.first) == JabbaCoverage::NORMAL;
-    sc.jabba->write(opts.analysisId + ".jabba.cov.txt.gz", opts.refGenome,
-		    have_normal, logger);
-  }
+  if (sc.jabba)
+    sc.jabba->write(opts.analysisId, opts.refGenome, logger);
 
   // make the VCF file
   //makeVCFs(sc);

@@ -46,7 +46,10 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   vs 0.969 on HCC1954, using fragCounter's own hg19 track). Columns: `seqnames start end gc map
   tumor.reads tumor.corrected [normal.reads normal.corrected] ratio`; `ratio`
   is tumor/normal with a normal, else the corrected tumor depth, scaled to
-  mean 1. Nothing is counted or written without the flag. A `-k` shard writes
+  mean 1. Each tumor BAM is counted separately: with more than one, a file per
+  tumor is written (`${ID}.t001.jabba.cov.txt.gz`, ...), each against the
+  pooled normal BAMs, for one JaBbA run per tumor from a joint svaba run.
+  Nothing is counted or written without the flag. A `-k` shard writes
   coverage for its own regions only, with the bias fit made on that shard
   (`JabbaCoverage.cpp`).
 

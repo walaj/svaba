@@ -298,6 +298,11 @@ svaba tovcf -i sample.bps.sorted.dedup.txt.gz -b tumor.bam -a sample \
 jba sample.sv.bnd.vcf sample.jabba.cov.txt.gz --field ratio ...
 ```
 
+With several tumor BAMs (`-t a.bam -t b.bam`), each is treated as a different
+tumor and gets its own file, `${ID}.t001.jabba.cov.txt.gz`,
+`${ID}.t002.jabba.cov.txt.gz`, ..., so one joint svaba run feeds one `jba` run
+per tumor. Normal BAMs are pooled into the one denominator all of them share.
+
 By default mappability is estimated per bin from the share of fragments at
 MAPQ >= 20, so no extra file is needed. `--jabba-map track.bedgraph[.gz]`
 (chrom, start, end, score 0-1) uses a mappability track instead and corrects

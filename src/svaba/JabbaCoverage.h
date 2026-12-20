@@ -20,12 +20,19 @@
 // corrects the counts for GC (and mappability, when estimated) with a loess
 // fit as fragCounter does, and writes ${ID}.jabba.cov.txt.gz, which `jba`
 // reads directly (--field ratio).
+//
+// Several BAMs: every tumor BAM (t001, t002, ...) is taken to be a different
+// tumor and gets its own counts and its own file,
+// ${ID}.<prefix>.jabba.cov.txt.gz, so one joint svaba run feeds one JaBbA run
+// per tumor. Normal BAMs are pooled into one denominator shared by all of
+// them. With a single tumor the file is just ${ID}.jabba.cov.txt.gz.
 
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -45,12 +52,11 @@ class JabbaCoverage {
     int32_t end   = 0;
   };
 
-  enum Sample { TUMOR = 0, NORMAL = 1 };
-
   static constexpr int kMaxTlen = 10000;   // fragCounter max.tlen
 
+  // `prefixes`: the prefix of every input BAM (t001, n001, ...)
   JabbaCoverage(const SeqLib::BamHeader& header, int window, int minmapq,
-		bool paired);
+		bool paired, const std::vector<std::string>& prefixes);
 
   // Work out the core of every queued chunk and which bins the run covers.
   // Call once, before the worker threads start.
@@ -67,16 +73,18 @@ class JabbaCoverage {
   // core of a queued chunk; false if the region is not one of them
   bool core(const SeqLib::GenomicRegion& region, Core& c) const;
 
-  // BAM prefix (t001, n001, ...) -> TUMOR / NORMAL
-  static int sampleOf(const std::string& prefix) {
-    return (!prefix.empty() && prefix[0] == 'n') ? NORMAL : TUMOR;
+  // BAM prefix (t001, n001, ...) -> index of the counters its reads go to
+  // (one per tumor BAM, one shared by all normal BAMs); -1 if unknown
+  int sampleOf(const std::string& prefix) const {
+    auto it = slot_.find(prefix);
+    return it == slot_.end() ? -1 : it->second;
   }
 
   // count one record read by the chunk with core `c`. Thread safe.
   inline void count(int sample, const SeqLib::BamRecord& r, const Core& c) {
     const uint32_t flag = r.AlignmentFlag();
     const int32_t  pos  = r.Position();
-    if (pos < c.start || pos >= c.end)
+    if (sample < 0 || pos < c.start || pos >= c.end)
       return;
     int64_t num; // twice the 1-based counting position
     if (paired_) {
@@ -108,10 +116,11 @@ class JabbaCoverage {
       counts_[sample][i].fetch_add(1, std::memory_order_relaxed);
   }
 
-  // Correct and write. `have_normal` adds the normal columns and makes
-  // `ratio` tumor / normal. Returns false (after logging) on failure.
-  bool write(const std::string& file, const std::string& ref_fasta,
-	     bool have_normal, SvabaLogger& logger) const;
+  // Correct and write one file per tumor (see top). With a normal, each file
+  // also has the normal columns and `ratio` is tumor / normal. Returns false
+  // (after logging) on failure.
+  bool write(const std::string& id, const std::string& ref_fasta,
+	     SvabaLogger& logger) const;
 
   int window() const { return window_; }
 
@@ -127,8 +136,15 @@ class JabbaCoverage {
   std::vector<size_t>      offset_;  // index of a contig's first bin
   size_t                   total_bins_ = 0;
 
-  // [sample][bin]
-  std::unique_ptr<std::atomic<uint32_t>[]> counts_[2];
+  // BAM prefix -> index into counts_. Tumor BAMs take 0..tumors_.size()-1 in
+  // prefix order; all normal BAMs share the next one. A run with no tumor BAM
+  // treats each BAM as its own sample instead, with no denominator.
+  std::map<std::string, int> slot_;
+  std::vector<std::string>   tumors_;   // prefix of each tumor slot
+  bool                       have_normal_ = false;
+
+  // [slot][bin]
+  std::vector<std::unique_ptr<std::atomic<uint32_t>[]>> counts_;
   // [bin], all samples pooled: fragments passing every filter but MAPQ. The
   // share of them at MAPQ >= minmapq is the bin's mappability as this library
   // sees it, used as the second bias covariate in place of an external

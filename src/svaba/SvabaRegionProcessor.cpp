@@ -526,7 +526,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
     // --jabba: count binned depth on this, the one full read of the chunk
     walker->jabba_on = sc.jabba && !region.IsEmpty() &&
       sc.jabba->core(region, walker->jabba_core);
-    walker->jabba_sample = JabbaCoverage::sampleOf(key);
+    walker->jabba_sample = sc.jabba ? sc.jabba->sampleOf(key) : -1;
     SeqLib::GRC bad = walker->readBam(unit);
     walker->jabba_on = false;
     //unit.badd.Concat(bad);
