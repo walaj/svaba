@@ -293,7 +293,7 @@ JaBbA needs breakend-style junction records, hence `--always-bnd`:
 ```bash
 svaba run -t tumor.bam -n normal.bam -G ref.fa -a sample -p 16 --jabba
 svaba postprocess -i sample -t 8 -m 4G
-svaba tovcf -i sample.bps.sorted.dedup.txt.gz -b tumor.bam -a sample \
+svaba tovcf -i sample.bps.sorted.dedup.txt.gz -b tumor.bam -G ref.fa -a sample \
             --always-bnd --plain --sv-out sample.sv.bnd.vcf --indel-out /dev/null
 jba sample.sv.bnd.vcf sample.jabba.cov.txt.gz --field ratio ...
 ```
