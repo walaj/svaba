@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <sstream>
 
@@ -203,21 +204,18 @@ void correctBias(std::vector<double>& reads,
     if (!std::isfinite(reads[i]))
       ideal[i] = 0;
 
-  // response range over valid bins with reads > 0
+  // bins with no reads are not used for the fit
   {
-    std::vector<double> v;
-    for (size_t i = 0; i < n; ++i)
-      if (ideal[i] && reads[i] > 0)
-	v.push_back(reads[i]);
-    if (v.size() < 100) {
+    size_t npos = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (ideal[i] && !(reads[i] > 0))
+	ideal[i] = 0;
+      npos += ideal[i];
+    }
+    if (npos < 100) {
       notes.push_back("too few bins with coverage; left uncorrected");
       return;
     }
-    std::sort(v.begin(), v.end());
-    const double rlo = quantileSorted(v, kRoutlier), rhi = quantileSorted(v, 1 - kRoutlier);
-    for (size_t i = 0; i < n; ++i)
-      if (ideal[i] && (reads[i] <= rlo || reads[i] > rhi))
-	ideal[i] = 0;
   }
   // covariate domains
   for (const auto* cv : covariates) {
@@ -245,43 +243,108 @@ void correctBias(std::vector<double>& reads,
   for (size_t f = 0; f < covariates.size(); ++f) {
     const std::vector<double>& cv = *covariates[f];
 
-    // neighbourhood medians of the current reads over the ideal bins
-    std::vector<std::vector<double>> per(nblock);
-    for (size_t i = 0; i < n; ++i)
-      if (ideal[i])
-	per[block[i]].push_back(reads[i]);
-    std::vector<double> med(nblock, kNA);
-    for (uint32_t b = 0; b < nblock; ++b) {
-      if (per[b].size() < 50)
-	continue;
-      std::sort(per[b].begin(), per[b].end());
-      med[b] = quantileSorted(per[b], 0.5);
-    }
+    // The curve is fit to reads / (median reads of the 5 Mb neighbourhood), so
+    // that copy number drops out. That median carries the bias of its own
+    // neighbourhood (GC content varies at the megabase scale), which flattens
+    // the fitted curve: one pass under-corrects, badly so for a library with
+    // strong GC bias. So iterate: take the medians from the reads as corrected
+    // by the previous round's curve, refit, and stop when the corrected values
+    // settle.
+    std::vector<double> est(reads); // reads with this covariate's bias removed
+    bool have = false;
+    const int kRounds = 10;
+    double xref = kNA; // covariate value at which the curve is scaled to 1
+    std::vector<double> probe, last; // the curve at fixed covariate values, round to round
+    for (int round = 0; round < kRounds; ++round) {
 
-    std::vector<std::pair<double, double>> pts;
-    size_t seen = 0;
-    for (size_t i = 0; i < n; ++i) {
-      if (!ideal[i])
-	continue;
-      if (seen++ % stride != 0)
-	continue;
-      const double m = med[block[i]];
-      if (!(m > 0))
-	continue;
-      pts.emplace_back(cv[i], reads[i] / m);
-    }
+      // Outlying bins (deletions, amplifications, artifacts) are left out by
+      // their corrected depth, not their raw depth: in a library with strong
+      // bias the lowest raw counts are simply the bins at one end of the
+      // covariate, and trimming them would bend the curve there. Round 0 has
+      // no corrected depth yet and trims nothing; the fit itself is robust.
+      double rlo = -std::numeric_limits<double>::infinity();
+      double rhi = std::numeric_limits<double>::infinity();
+      if (round > 0) {
+	std::vector<double> v;
+	for (size_t i = 0; i < n; ++i)
+	  if (ideal[i] && std::isfinite(est[i]))
+	    v.push_back(est[i]);
+	std::sort(v.begin(), v.end());
+	if (v.size() >= 100) {
+	  rlo = quantileSorted(v, kRoutlier);
+	  rhi = quantileSorted(v, 1 - kRoutlier);
+	}
+      }
+      auto use = [&](size_t i) {
+	return ideal[i] && std::isfinite(est[i]) && est[i] > rlo && est[i] <= rhi;
+      };
 
-    LoessCurve curve;
-    if (!curve.fit(pts, 0.3)) {
+      std::vector<std::vector<double>> per(nblock);
+      for (size_t i = 0; i < n; ++i)
+	if (use(i))
+	  per[block[i]].push_back(est[i]);
+      std::vector<double> med(nblock, kNA);
+      for (uint32_t b = 0; b < nblock; ++b) {
+	if (per[b].size() < 50)
+	  continue;
+	std::sort(per[b].begin(), per[b].end());
+	med[b] = quantileSorted(per[b], 0.5);
+      }
+
+      std::vector<std::pair<double, double>> pts;
+      size_t seen = 0;
+      for (size_t i = 0; i < n; ++i) {
+	if (!use(i))
+	  continue;
+	if (seen++ % stride != 0)
+	  continue;
+	const double m = med[block[i]];
+	if (!(m > 0))
+	  continue;
+	pts.emplace_back(cv[i], reads[i] / m);
+      }
+
+      LoessCurve curve;
+      if (!curve.fit(pts, 0.3))
+	break;
+      have = true;
+      if (!std::isfinite(xref)) { // pts is sorted by the fit
+	xref = pts[pts.size() / 2].first;
+	for (int q = 1; q < 20; ++q)
+	  probe.push_back(pts[pts.size() * q / 20].first);
+      }
+      const double scale = curve.predict(xref);
+      if (!(scale > 0))
+	break;
+
+      // settled when the curve moves under 1% anywhere between the 5th and
+      // 95th percentile of the covariate
+      double maxchg = std::numeric_limits<double>::infinity();
+      std::vector<double> now;
+      for (double x : probe)
+	now.push_back(curve.predict(x) / scale);
+      if (!last.empty()) {
+	maxchg = 0;
+	for (size_t k = 0; k < now.size(); ++k)
+	  if (std::isfinite(now[k]) && std::isfinite(last[k]) && last[k] > 0)
+	    maxchg = std::max(maxchg, std::fabs(now[k] / last[k] - 1));
+      }
+      last.swap(now);
+      for (size_t i = 0; i < n; ++i) {
+	if (!std::isfinite(reads[i]))
+	  continue;
+	const double p = curve.predict(cv[i]) / scale;
+	const double e = (std::isfinite(p) && p > 0) ? reads[i] / p : kNA;
+	est[i] = e;
+      }
+      if (maxchg < 0.01)
+	break;
+    }
+    if (!have) {
       notes.push_back("loess fit " + std::to_string(f + 1) + " failed; skipped");
       continue;
     }
-    for (size_t i = 0; i < n; ++i) {
-      if (!std::isfinite(reads[i]))
-	continue;
-      const double p = curve.predict(cv[i]);
-      reads[i] = (std::isfinite(p) && p > 0) ? reads[i] / p : kNA;
-    }
+    reads.swap(est);
   }
 }
 
@@ -303,6 +366,62 @@ void put(std::ostream& o, double x) {
     o << x;
   else
     o << "NA";
+}
+
+// one output row: a bin (1-based start, inclusive end)
+struct CovRow {
+  std::string chr;
+  int64_t start = 0, end = 0;
+};
+
+// tumor / normal ratio (corrected tumor depth without a normal), mean 1
+std::vector<double> covRatio(const std::vector<double>& tcor,
+			     const std::vector<double>& ncor, bool have_normal) {
+  std::vector<double> ratio(tcor.size(), kNA);
+  for (size_t i = 0; i < tcor.size(); ++i) {
+    if (!have_normal)
+      ratio[i] = tcor[i];
+    else if (std::isfinite(tcor[i]) && std::isfinite(ncor[i]) && ncor[i] > 0)
+      ratio[i] = tcor[i] / ncor[i];
+  }
+  if (have_normal)
+    meanNormalize(ratio);
+  return ratio;
+}
+
+// write one coverage file; returns the number of bins with a ratio
+size_t writeCovFile(const std::string& file, const std::vector<CovRow>& rows,
+		    const std::vector<double>& gc, const std::vector<double>& map,
+		    bool any_map,
+		    const std::vector<double>& treads, const std::vector<double>& tcor,
+		    const std::vector<double>& nreads, const std::vector<double>& ncor,
+		    bool have_normal, const std::vector<double>& ratio) {
+  ogzstream os;
+  svabaUtils::fopen(file, os);
+  os << "seqnames\tstart\tend\tgc";
+  if (any_map)
+    os << "\tmap";
+  os << "\ttumor.reads\ttumor.corrected";
+  if (have_normal)
+    os << "\tnormal.reads\tnormal.corrected";
+  os << "\tratio\n";
+  size_t nfinite = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    os << rows[i].chr << '\t' << rows[i].start << '\t' << rows[i].end << '\t';
+    put(os, gc[i]);
+    if (any_map) { os << '\t'; put(os, map[i]); }
+    os << '\t'; put(os, treads[i]);
+    os << '\t'; put(os, tcor[i]);
+    if (have_normal) {
+      os << '\t'; put(os, nreads[i]);
+      os << '\t'; put(os, ncor[i]);
+    }
+    os << '\t'; put(os, ratio[i]);
+    os << '\n';
+    nfinite += std::isfinite(ratio[i]);
+  }
+  os.close();
+  return nfinite;
 }
 
 } // namespace
@@ -493,8 +612,7 @@ bool JabbaCoverage::write(const std::string& id, const std::string& ref_fasta,
   // there start in the part that was not read.
   const int pad = std::max(1, (500 + window_ - 1) / window_);
 
-  struct Row { int32_t chr; int64_t bin; };
-  std::vector<Row> rows;
+  std::vector<CovRow> rows;
   std::vector<double> gc, map, nreads;
   std::vector<std::vector<double>> treads(nt);
   std::vector<uint32_t> block;
@@ -563,7 +681,7 @@ bool JabbaCoverage::write(const std::string& id, const std::string& ref_fasta,
 	any_map = true;
       }
 
-      rows.push_back({static_cast<int32_t>(chr), b});
+      rows.push_back({chrname_[chr], s + 1, e});
       gc.push_back(g);
       map.push_back(m);
       complete.push_back(ok);
@@ -607,47 +725,128 @@ bool JabbaCoverage::write(const std::string& id, const std::string& ref_fasta,
     for (const auto& s : notes)
       logger.log(true, true, "--jabba: ", tumors_[t], ": ", s);
 
-    std::vector<double> ratio(rows.size(), kNA);
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (!have_normal)
-	ratio[i] = tcor[i];
-      else if (std::isfinite(tcor[i]) && std::isfinite(ncor[i]) && ncor[i] > 0)
-	ratio[i] = tcor[i] / ncor[i];
-    }
-    if (have_normal)
-      meanNormalize(ratio);
-
-    ogzstream os;
-    svabaUtils::fopen(file, os);
-    os << "seqnames\tstart\tend\tgc";
-    if (any_map)
-      os << "\tmap";
-    os << "\ttumor.reads\ttumor.corrected";
-    if (have_normal)
-      os << "\tnormal.reads\tnormal.corrected";
-    os << "\tratio\n";
-    size_t nfinite = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      const int64_t s = rows[i].bin * window_;
-      const int64_t e = std::min<int64_t>(chrlen_[rows[i].chr], s + window_);
-      os << chrname_[rows[i].chr] << '\t' << (s + 1) << '\t' << e << '\t';
-      put(os, gc[i]);
-      if (any_map) { os << '\t'; put(os, map[i]); }
-      os << '\t'; put(os, treads[t][i]);
-      os << '\t'; put(os, tcor[i]);
-      if (have_normal) {
-	os << '\t'; put(os, nreads[i]);
-	os << '\t'; put(os, ncor[i]);
-      }
-      os << '\t'; put(os, ratio[i]);
-      os << '\n';
-      nfinite += std::isfinite(ratio[i]);
-    }
-    os.close();
+    const std::vector<double> ratio = covRatio(tcor, ncor, have_normal);
+    const size_t nfinite = writeCovFile(file, rows, gc, map, any_map, treads[t], tcor,
+					nreads, ncor, have_normal, ratio);
 
     logger.log(true, true, "--jabba: wrote ", SeqLib::AddCommas(rows.size()), " ",
 	       window_, " bp bins (", SeqLib::AddCommas(nfinite),
 	       " with a coverage value) for ", tumors_[t], " to ", file);
   }
   return true;
+}
+
+// `svaba jabba-cov`: redo the bias correction of an existing --jabba coverage
+// file from the raw counts, GC and mappability it already holds.
+void runJabbaCov(int argc, char** argv) {
+
+  std::string in, out;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if ((a == "-i" || a == "--input") && i + 1 < argc) in = argv[++i];
+    else if ((a == "-o" || a == "--output") && i + 1 < argc) out = argv[++i];
+    else { in.clear(); break; }
+  }
+  if (in.empty() || out.empty() || in == out) {
+    std::cerr <<
+      "\nUsage: svaba jabba-cov -i IN.jabba.cov.txt.gz -o OUT.jabba.cov.txt.gz\n\n"
+      "  Redo the GC / mappability correction of a coverage file written by\n"
+      "  `svaba run --jabba`, from the raw counts, GC and mappability columns it\n"
+      "  already holds. No BAM or reference is read. Use it to bring a file from\n"
+      "  an older svaba up to the current correction without rerunning svaba.\n"
+      "  The corrected and ratio columns are replaced; all else is kept.\n\n";
+    exit(in.empty() && out.empty() ? EXIT_SUCCESS : EXIT_FAILURE);
+  }
+
+  gzFile fp = gzopen(in.c_str(), "rb");
+  if (!fp) {
+    std::cerr << "svaba jabba-cov: could not open " << in << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  auto split = [](char* line) {
+    std::vector<char*> f;
+    char* save = nullptr;
+    for (char* t = strtok_r(line, "\t\n\r", &save); t; t = strtok_r(nullptr, "\t\n\r", &save))
+      f.push_back(t);
+    return f;
+  };
+  auto num = [](const char* t) {
+    char* e = nullptr;
+    const double v = std::strtod(t, &e);
+    return (e == t || *e) ? kNA : v;   // "NA" and the like
+  };
+
+  char buf[8192];
+  int cgc = -1, cmap = -1, ctr = -1, cnr = -1;
+  size_t ncol = 0;
+  if (gzgets(fp, buf, sizeof(buf))) {
+    const std::vector<char*> h = split(buf);
+    ncol = h.size();
+    for (size_t i = 0; i < h.size(); ++i) {
+      const std::string c = h[i];
+      if (c == "gc") cgc = i;
+      else if (c == "map") cmap = i;
+      else if (c == "tumor.reads") ctr = i;
+      else if (c == "normal.reads") cnr = i;
+    }
+  }
+  if (cgc < 0 || ctr < 0) {
+    std::cerr << "svaba jabba-cov: " << in << " is not a --jabba coverage file "
+	      << "(no gc / tumor.reads columns)" << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  const bool have_normal = cnr >= 0, any_map = cmap >= 0;
+
+  std::vector<CovRow> rows;
+  std::vector<double> gc, map, treads, nreads;
+  std::vector<uint32_t> block;
+  uint32_t nblock = 0;
+  std::string last_chr;
+  int64_t block_start = 0;
+  while (gzgets(fp, buf, sizeof(buf))) {
+    const std::vector<char*> f = split(buf);
+    if (f.size() != ncol)
+      continue;
+    CovRow r;
+    r.chr = f[0];
+    r.start = std::atoll(f[1]);
+    r.end = std::atoll(f[2]);
+    // 5 Mb neighbourhoods, restarted on each contig
+    if (rows.empty() || r.chr != last_chr || r.start - block_start >= 5000000) {
+      ++nblock;
+      block_start = r.start;
+      last_chr = r.chr;
+    }
+    rows.push_back(r);
+    block.push_back(nblock - 1);
+    gc.push_back(num(f[cgc]));
+    map.push_back(any_map ? num(f[cmap]) : kNA);
+    treads.push_back(num(f[ctr]));
+    if (have_normal)
+      nreads.push_back(num(f[cnr]));
+  }
+  gzclose(fp);
+  if (rows.empty()) {
+    std::cerr << "svaba jabba-cov: no bins in " << in << std::endl;
+    exit(EXIT_FAILURE);
+  }
+
+  std::vector<const std::vector<double>*> covs{&gc};
+  if (any_map)
+    covs.push_back(&map);
+  std::vector<std::string> notes;
+  std::vector<double> tcor = treads, ncor = nreads;
+  correctBias(tcor, covs, block, nblock, notes);
+  meanNormalize(tcor);
+  if (have_normal) {
+    correctBias(ncor, covs, block, nblock, notes);
+    meanNormalize(ncor);
+  }
+  for (const auto& s : notes)
+    std::cerr << "svaba jabba-cov: " << s << std::endl;
+  const std::vector<double> ratio = covRatio(tcor, ncor, have_normal);
+  const size_t nfinite = writeCovFile(out, rows, gc, map, any_map, treads, tcor,
+				      nreads, ncor, have_normal, ratio);
+  std::cerr << "svaba jabba-cov: wrote " << SeqLib::AddCommas(rows.size()) << " bins ("
+	    << SeqLib::AddCommas(nfinite) << " with a coverage value) to " << out << std::endl;
 }

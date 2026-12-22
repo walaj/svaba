@@ -42,6 +42,10 @@
 
 class SvabaLogger;
 
+// `svaba jabba-cov`: redo the bias correction of an existing coverage file
+// from the raw counts it holds (no BAM needed).
+void runJabbaCov(int argc, char** argv);
+
 class JabbaCoverage {
 
  public:

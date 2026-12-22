@@ -303,6 +303,11 @@ tumor and gets its own file, `${ID}.t001.jabba.cov.txt.gz`,
 `${ID}.t002.jabba.cov.txt.gz`, ..., so one joint svaba run feeds one `jba` run
 per tumor. Normal BAMs are pooled into the one denominator all of them share.
 
+`svaba jabba-cov -i old.jabba.cov.txt.gz -o new.jabba.cov.txt.gz` redoes the
+correction of an existing coverage file from the raw counts it holds, without
+the BAMs. Files written before the December 2026 correction fix should be put
+through it, above all for libraries with strong GC bias.
+
 By default mappability is estimated per bin from the share of fragments at
 MAPQ >= 20, so no extra file is needed. `--jabba-map track.bedgraph[.gz]`
 (chrom, start, end, score 0-1) uses a mappability track instead and corrects

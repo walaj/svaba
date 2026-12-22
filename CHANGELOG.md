@@ -31,6 +31,21 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+- `--jabba`: the GC / mappability correction under-corrected libraries with
+  strong GC bias (a low-GC to high-GC depth ratio of 0.89 -> 1.31 stayed at
+  that after "correction" in one tumor; now 1.00 -> 1.03). The loess curve is
+  fit to depth relative to its 5 Mb neighbourhood, and that neighbourhood
+  median carries its own bias, which flattened the curve; the fit now iterates
+  until the curve settles. Outlying bins are also now trimmed by corrected
+  rather than raw depth: in a biased library the lowest raw counts are just
+  the bins at one end of the GC range.
+
+### Added
+- `svaba jabba-cov -i IN -o OUT` redoes the correction of an existing
+  `--jabba` coverage file from the raw counts, GC and mappability it holds
+  (no BAM or reference), to bring files from an older svaba up to date.
+
 ### Added
 - `svaba run --jabba` writes `${ID}.jabba.cov.txt.gz`: binned read depth for
   JaBbA, counted while svaba reads the BAMs, so a separate fragCounter pass is
