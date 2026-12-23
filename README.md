@@ -118,6 +118,8 @@ per-region timing; `${ID}.log` is the run log.
 `${ID}.jabba.cov.txt.gz` (behind `--jabba`) is binned, GC- and
 mappability-corrected read depth for [JaBbA](https://github.com/mskilab-org/JaBbA),
 replacing a separate fragCounter run; see the JaBbA recipe below.
+`${ID}.jabba.hets.txt.gz` (behind `--jabba-hets`) is REF / ALT read counts at
+known SNP sites in tumor and normal, replacing a separate hetpileups run.
 
 Opt-in outputs (behind `--dump-reads`, can run to tens of GB on deep samples):
 `${ID}.r2c.db` (queryable SQLite of every contig + its r2c-aligned reads),
@@ -285,23 +287,53 @@ svaba run -t sample.bam -k targets.bed -a exome_cap -G ref.fa
 svaba run -t sample.bam -k chr17:7,541,145-7,621,399 -a TP53 -G ref.fa
 ```
 
-**Junctions and coverage for JaBbA** from one run. `--jabba` counts fragments
-per 1 kb bin (`--jabba-window` to change) while svaba walks the BAMs, with the
-same counting rule as fragCounter, and corrects them for GC and mappability.
-JaBbA needs breakend-style junction records, hence `--always-bnd`:
+**Junctions, coverage and hets for JaBbA** from one run. `--jabba` counts
+fragments per 1 kb bin (`--jabba-window` to change) while svaba walks the BAMs,
+with the same counting rule as fragCounter, and corrects them for GC and
+mappability. `--jabba-hets SITES` (which turns `--jabba` on) also counts REF
+and ALT reads at known SNP sites in tumor and normal, with the same counting
+rule as hetpileups. JaBbA needs breakend-style junction records, hence
+`--always-bnd`:
 
 ```bash
-svaba run -t tumor.bam -n normal.bam -G ref.fa -a sample -p 16 --jabba
+svaba run -t tumor.bam -n normal.bam -G ref.fa -a sample -p 16 \
+          --jabba-hets hapmap_3.3.hg38.vcf.gz
 svaba postprocess -i sample -t 8 -m 4G
 svaba tovcf -i sample.bps.sorted.dedup.txt.gz -b tumor.bam -G ref.fa -a sample \
             --always-bnd --plain --sv-out sample.sv.bnd.vcf --indel-out /dev/null
-jba sample.sv.bnd.vcf sample.jabba.cov.txt.gz --field ratio ...
+jba sample.sv.bnd.vcf sample.jabba.cov.txt.gz --field ratio \
+    --hets sample.jabba.hets.txt.gz ...
 ```
 
 With several tumor BAMs (`-t a.bam -t b.bam`), each is treated as a different
-tumor and gets its own file, `${ID}.t001.jabba.cov.txt.gz`,
-`${ID}.t002.jabba.cov.txt.gz`, ..., so one joint svaba run feeds one `jba` run
-per tumor. Normal BAMs are pooled into the one denominator all of them share.
+tumor and gets its own files, `${ID}.t001.jabba.cov.txt.gz` and
+`${ID}.t001.jabba.hets.txt.gz`, `${ID}.t002...`, so one joint svaba run feeds
+one `jba` run per tumor. Normal BAMs are pooled into the one denominator all of
+them share.
+
+The hets file lets JaBbA estimate purity and ploidy from allele fractions;
+with coverage alone it falls back to a coverage-only grid search, which can be
+badly wrong for low-purity tumors. `SITES` is a list of biallelic SNPs, a VCF
+(HapMap 3.3 is the usual choice) or a table of chrom / 0-based start / end /
+ref / alt, plain or gzipped; contig names may differ from the BAM's by a `chr`
+prefix. The file has the columns of hetpileups' `sites.txt` (`seqnames`,
+`start`, `end`, the two alleles, `ref.count.t`, `alt.count.t`, `ref.count.n`,
+`alt.count.n` and the four allele fractions), and JaBbA itself picks the
+heterozygous sites from the normal counts. That is why a normal BAM is
+required: `--jabba-hets` is refused for a tumor-only run. As in hetpileups,
+every mapped record covering a site counts, duplicates and secondary or
+supplementary alignments included, and both mates of a pair count where they
+overlap; unlike hetpileups there is no depth cap. By default only sites where
+the normal shows both alleles are written; `--jabba-hets-all` writes every
+site.
+
+For BAMs of a run that already exists, `svaba jabba-hets` does the same
+counting without the variant calling (22 minutes for seven 30-60x genomes on
+10 threads, under 0.5 GB):
+
+```bash
+svaba jabba-hets -t tumor.bam -n normal.bam -s hapmap_3.3.hg38.vcf.gz -a sample -p 16
+```
 
 `svaba jabba-cov -i old.jabba.cov.txt.gz -o new.jabba.cov.txt.gz` redoes the
 correction of an existing coverage file from the raw counts it holds, without
@@ -315,7 +347,15 @@ low-mappability bins more completely.
 
 Run it genome-wide: the bias fit is made on the bins of that run, and bins
 outside the processed regions are `NA`. R needs the `R.utils` package to read
-the gzipped coverage file.
+the gzipped coverage and hets files (or gunzip them first).
+
+Check the JaBbA log after a run with `--hets`: it should say `Using Sequenza to
+estimate purity ploidy`. JaBbA builds from before June 2026 (the
+`mskilab/jabba:latest` Docker image among them) strip the `chr` prefix from
+coverage and junctions but not from hets, log `None of the provided (if any)
+germline heterozygosity site overlap the segments, ignore hets`, and fall back
+to the coverage-only estimate. Use a current JaBbA, or remove the prefix from
+the first column of the hets file.
 
 **Non-human genome** (mouse, zebrafish, …). By default svaba assumes a human
 reference (mate lookups skip past chrY, insert-size learning samples chr1–chrY).

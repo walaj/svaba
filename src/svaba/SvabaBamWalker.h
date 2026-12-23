@@ -10,6 +10,7 @@
 #include "SeqLib/ReadFilter.h"
 #include "STCoverage.h"
 #include "JabbaCoverage.h"
+#include "JabbaHets.h"
 #include "SeqLib/BWAAligner.h"
 #include "DiscordantRealigner.h"
 
@@ -141,6 +142,8 @@ class svabaBamWalker: public SeqLib::BamReader {
   bool jabba_on = false;
   int  jabba_sample = 0;
   JabbaCoverage::Core jabba_core;
+  // --jabba-hets: set together with jabba_on; null when the option is off
+  JabbaHets* jabba_hets = nullptr;
 
   // should we get the read coverage
   bool get_coverage = true;

@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include "JabbaCoverage.h"
+#include "JabbaHets.h"
 #include "SvabaOptions.h"
 #include "SvabaGitVersion.h"   // generated: SVABA_GIT_HASH / DESCRIBE / DIRTY
 
@@ -44,6 +45,7 @@ static void printUsage() {
               << "  postprocess    Sort + streaming-dedup per-suffix output BAMs\n"
               << "  tovcf          Convert a deduped bps.txt.gz into VCFv4.5 output\n"
               << "  jabba-cov      Redo the bias correction of a --jabba coverage file\n"
+              << "  jabba-hets     Count REF/ALT reads at SNP sites for JaBbA's hets file\n"
               << "  extract-pairs  Extract read pairs from a BAM by SEQ match (+ rev-comp)\n\n"
               << "Run 'svaba --version' to print the version and build commit.\n"
               << "Report issues at https://github.com/walaj/svaba/issues\n";
@@ -94,6 +96,9 @@ int main(int argc, char* argv[]) {
     }
     else if (cmd == "jabba-cov") {
         return (runJabbaCov(argc - 1, argv + 1), EXIT_SUCCESS);
+    }
+    else if (cmd == "jabba-hets") {
+        return (runJabbaHets(argc - 1, argv + 1), EXIT_SUCCESS);
     }
     else if (cmd == "extract-pairs") {
         return (runExtractPairs(argc - 1, argv + 1), EXIT_SUCCESS);

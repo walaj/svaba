@@ -35,6 +35,7 @@
 #include "SvabaFileLoader.h"
 #include "SvabaOutputWriter.h"
 #include "JabbaCoverage.h"
+#include "JabbaHets.h"
 #include "SvabaAssemblerEngine.h"
 #include "SvabaAssemblerConfig.h"
 #include "SeqLib/BamReader.h"
@@ -627,6 +628,41 @@ void runsvaba(int argc, char** argv) {
     }
   }
 
+  // --jabba-hets: allele counters at SNP sites, over the same chunk cores
+  if (opts.jabbaHetsAll && opts.jabbaHets.empty())
+    logger.log(true, true, "WARNING: --jabba-hets-all has no effect without --jabba-hets");
+  if (!opts.jabbaHets.empty() && sc.jabba) {
+    std::vector<std::string> prefixes, chrname;
+    std::vector<int32_t> chrlen;
+    for (const auto& b : opts.bams)
+      prefixes.push_back(b.first);
+    for (int i = 0; i < sc.header.NumSequences(); ++i) {
+      chrname.push_back(sc.header.IDtoName(i));
+      chrlen.push_back(sc.header.GetSequenceLength(i));
+    }
+    auto hets = std::make_shared<JabbaHets>(chrname, chrlen, prefixes);
+    if (!hets->haveNormal() || hets->numTumors() == 0) {
+      logger.log(true, true, "ERROR: --jabba-hets needs a tumor BAM (-t) and a normal BAM (-n): ",
+		 "JaBbA picks the heterozygous sites from the normal counts");
+      exit(EXIT_FAILURE);
+    }
+    std::string msg;
+    if (!hets->loadSites(opts.jabbaHets, msg)) {
+      logger.log(true, true, "ERROR: --jabba-hets: ", msg);
+      exit(EXIT_FAILURE);
+    }
+    std::vector<int32_t> core_chr;
+    std::vector<JabbaCoverage::Core> cores;
+    sc.jabba->allCores(core_chr, cores);
+    std::vector<JabbaHets::Interval> covered;
+    covered.reserve(cores.size());
+    for (size_t i = 0; i < cores.size(); ++i)
+      covered.push_back({core_chr[i], cores[i].start, cores[i].end});
+    hets->setCovered(std::move(covered));
+    sc.jabba_hets = hets;
+    logger.log(true, true, "--jabba-hets: ", msg);
+  }
+
   // send the jobs to the queue
   logger.log(true, true, "Starting detection pipeline");
   sendThreads(regionsToRun, sc); 
@@ -637,6 +673,15 @@ void runsvaba(int argc, char** argv) {
   // --jabba: correct and write the binned coverage
   if (sc.jabba)
     sc.jabba->write(opts.analysisId, opts.refGenome, logger);
+
+  // --jabba-hets: write the allele counts
+  if (sc.jabba_hets) {
+    std::string msg;
+    sc.jabba_hets->write(opts.analysisId, opts.jabbaHetsAll, msg);
+    std::istringstream ms(msg);
+    for (std::string l; std::getline(ms, l); )
+      logger.log(true, true, "--jabba-hets: ", l);
+  }
 
   // make the VCF file
   //makeVCFs(sc);

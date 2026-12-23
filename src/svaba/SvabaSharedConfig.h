@@ -21,6 +21,7 @@ class SvabaOptions;
 class SvabaOutputWriter;
 class DBSnpFilter;
 class JabbaCoverage;
+class JabbaHets;
 
 // Labeled annotation interval (e.g. a RepeatMasker / SegDup / custom BED row).
 // Carries the BED col-4 label INLINE because GRC::CreateTreeMap CoordinateSorts
@@ -106,6 +107,8 @@ class SvabaSharedConfig {
   // --jabba binned coverage counters; null when the option is off. Created in
   // run_svaba before the workers start; counting is thread safe.
   std::shared_ptr<JabbaCoverage> jabba;
+  // --jabba-hets allele counters at SNP sites; null when the option is off
+  std::shared_ptr<JabbaHets> jabba_hets;
 
   int readlen = -1;
   double insertsize = -1;

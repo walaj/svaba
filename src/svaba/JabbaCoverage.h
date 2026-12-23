@@ -77,6 +77,9 @@ class JabbaCoverage {
   // core of a queued chunk; false if the region is not one of them
   bool core(const SeqLib::GenomicRegion& region, Core& c) const;
 
+  // every chunk core as (contig id, start, end), in no particular order
+  void allCores(std::vector<int32_t>& chr, std::vector<Core>& cores) const;
+
   // BAM prefix (t001, n001, ...) -> index of the counters its reads go to
   // (one per tumor BAM, one shared by all normal BAMs); -1 if unknown
   int sampleOf(const std::string& prefix) const {

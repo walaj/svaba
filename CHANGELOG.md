@@ -45,6 +45,31 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `svaba jabba-cov -i IN -o OUT` redoes the correction of an existing
   `--jabba` coverage file from the raw counts, GC and mappability it holds
   (no BAM or reference), to bring files from an older svaba up to date.
+- `svaba run --jabba-hets SITES` writes `${ID}.jabba.hets.txt.gz`: REF and ALT
+  read counts at known SNP sites (e.g. `hapmap_3.3.hg38.vcf.gz`) in tumor and
+  normal, counted while svaba reads the BAMs, for `jba --hets`. With it JaBbA
+  estimates purity and ploidy from allele fractions instead of from coverage
+  alone. This replaces a separate hetpileups run and has the columns of its
+  `sites.txt`. The counting rule is that pipeline's (Rsamtools pileup as
+  called by `bamUtils::mafcount`): every mapped record covering a site
+  counts, duplicates, secondary and supplementary alignments included, at any
+  MAPQ, both mates of an overlapping pair, for bases of quality >= 20.
+  Checked against hetpileups' own `Pileups.R` on two tumor/normal pairs
+  (7,766 of 7,766 sites identical, all four counts) and against
+  `samtools mpileup -A -B -x -q 0 -Q 20 -d 0 --ff UNMAP`. Differences from
+  hetpileups: no depth cap (its `--maxdepth`), only biallelic single-base
+  SNPs are read from the site list (it writes the others with no ALT count),
+  and the first record of the site file is counted (its header-skipping loop
+  drops it).
+  Needs a tumor and a normal BAM. `--jabba-hets` turns `--jabba` on. One file
+  per tumor BAM (`${ID}.t001.jabba.hets.txt.gz`, ...), each with the pooled
+  normal counts; by default only sites where the normal shows both alleles
+  are written (hetpileups' default), `--jabba-hets-all` writes every site.
+  Counts do not depend on `-p`; sites in regions the run did not read in full
+  are left out. Without the flag nothing is allocated, counted or written
+  (`JabbaHets.cpp`).
+- `svaba jabba-hets -t T.bam -n N.bam -s SITES -a ID [-p N]` does the same
+  counting as a standalone pass over the BAMs, for runs that already exist.
 
 ### Added
 - `svaba run --jabba` writes `${ID}.jabba.cov.txt.gz`: binned read depth for

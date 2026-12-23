@@ -430,6 +430,11 @@ class SvabaOptions {
   // empty, mappability is estimated from the BAM's own MAPQ distribution.
   std::string jabbaMap;
   static constexpr int jabbaMinMapq = 20;  // fragCounter's default
+  // --jabba-hets: SNP sites (VCF or chrom/start/end/ref/alt) at which to
+  // count REF and ALT reads for JaBbA's hets file. Turns --jabba on. See
+  // JabbaHets.h.
+  std::string jabbaHets;
+  bool jabbaHetsAll = false;  // --jabba-hets-all: write every site
 
   // When false (default), reads whose corrected sequence matches the
   // original BAM sequence reuse the input BAM's CIGAR/NM for the

@@ -211,8 +211,11 @@ SeqLib::GRC svabaBamWalker::readBam(svabaThreadUnit& unit) {
   while ( auto bamrec = this->Next()) {
 
     // --jabba binned coverage: before any svaba read filter
-    if (jabba_on)
+    if (jabba_on) {
       sc.jabba->count(jabba_sample, *bamrec, jabba_core);
+      if (jabba_hets)
+	jabba_hets->count(jabba_sample, bamrec->raw(), jabba_core.start, jabba_core.end);
+    }
     
     // makes a deep copy. So when bamrec goes out at end of this iteration, s is still safe
     svabaReadPtr s = std::make_shared<svabaRead>(*bamrec, prefix_);
@@ -288,8 +291,11 @@ SeqLib::GRC svabaBamWalker::readBam(svabaThreadUnit& unit) {
       // --jabba: svaba gives up on this window, but the depth counts still
       // need every read in it. Read the rest for counting only.
       if (jabba_on)
-	while (auto rest = this->Next())
+	while (auto rest = this->Next()) {
 	  sc.jabba->count(jabba_sample, *rest, jabba_core);
+	  if (jabba_hets)
+	    jabba_hets->count(jabba_sample, rest->raw(), jabba_core.start, jabba_core.end);
+	}
 
       // force it to try the next region, or return if none left
       ++region_idx_; // increment to next region

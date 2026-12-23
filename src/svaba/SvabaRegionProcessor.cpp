@@ -527,8 +527,10 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
     walker->jabba_on = sc.jabba && !region.IsEmpty() &&
       sc.jabba->core(region, walker->jabba_core);
     walker->jabba_sample = sc.jabba ? sc.jabba->sampleOf(key) : -1;
+    walker->jabba_hets = walker->jabba_on ? sc.jabba_hets.get() : nullptr;
     SeqLib::GRC bad = walker->readBam(unit);
     walker->jabba_on = false;
+    walker->jabba_hets = nullptr;
     //unit.badd.Concat(bad);
 
     sc.logger.log(sc.opts.verbose > 3, false, "...finished reading, found ", bad.size(), " bad regions");

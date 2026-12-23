@@ -1,4 +1,5 @@
 #include "JabbaCoverage.h"
+#include "JabbaHets.h"
 
 #include <algorithm>
 #include <cmath>
@@ -431,23 +432,8 @@ JabbaCoverage::JabbaCoverage(const SeqLib::BamHeader& header, int window,
 			     const std::vector<std::string>& prefixes)
   : window_(window), minmapq_(minmapq), paired_(paired) {
 
-  std::vector<std::string> pf(prefixes);
-  std::sort(pf.begin(), pf.end());
-  bool any_tumor = false;
-  for (const auto& p : pf)
-    any_tumor = any_tumor || p.empty() || p[0] != 'n';
-  for (const auto& p : pf) {
-    if (any_tumor && !p.empty() && p[0] == 'n') {
-      have_normal_ = true;
-    } else {
-      slot_[p] = static_cast<int>(tumors_.size());
-      tumors_.push_back(p);
-    }
-  }
-  if (have_normal_)
-    for (const auto& p : pf)
-      if (!slot_.count(p))
-	slot_[p] = static_cast<int>(tumors_.size());
+  // same sample slots as --jabba-hets
+  JabbaHets::assignSlots(prefixes, slot_, tumors_, have_normal_);
   counts_.resize(tumors_.size() + (have_normal_ ? 1 : 0));
 
   const int nseq = header.NumSequences();
@@ -591,6 +577,15 @@ bool JabbaCoverage::core(const SeqLib::GenomicRegion& region, Core& c) const {
     return false;
   c = it->second;
   return true;
+}
+
+void JabbaCoverage::allCores(std::vector<int32_t>& chr, std::vector<Core>& cores) const {
+  chr.clear();
+  cores.clear();
+  for (const auto& kv : cores_) {
+    chr.push_back(static_cast<int32_t>(kv.first >> 32));
+    cores.push_back(kv.second);
+  }
 }
 
 bool JabbaCoverage::write(const std::string& id, const std::string& ref_fasta,

@@ -26,6 +26,24 @@ Top-level layout:
   One counter set per tumor BAM (one output file each when there are several),
   normals pooled. Written at the end of `run_svaba`. Validated bin-for-bin against fragCounter
   on HCC1954 (see CHANGELOG).
+- `src/svaba/JabbaHets.cpp/.h` — `--jabba-hets SITES` (turns `--jabba` on): REF / ALT read
+  counts at known SNP sites (HapMap VCF or chrom/start0/end/ref/alt) for `jba --hets`, counted
+  at the same hook as coverage (`readBam`, `jabba_on`, chunk-core exact-once rule, same sample
+  slots via `JabbaHets::assignSlots`). Counting rule = mskilab hetpileups (`Pileups.R` ->
+  `bamUtils::mafcount` -> Rsamtools `applyPileups`, htslib 1.7 pileup): every MAPPED record
+  counts, duplicates / secondary / supplementary / QC-fail included, MAPQ >= 0, base quality
+  >= 20, both mates where they overlap, no BAQ; no depth cap here (hetpileups: 500). Do not
+  "fix" those filters: they are the spec, checked site-for-site against `Pileups.R` in the
+  `mskilab/hetpileups` image and against
+  `samtools mpileup -A -B -x -q 0 -Q 20 -d 0 --ff UNMAP`. Output `${ID}[.t00N].jabba.hets.txt.gz`
+  has hetpileups' 13 `sites.txt` columns; default rows = sites where the pooled normal shows
+  both alleles (`--jabba-hets-all` for all). Needs a tumor AND a normal BAM (error at startup
+  otherwise). `svaba jabba-hets` (`runJabbaHets`) is the standalone pass over BAMs (osteo7,
+  7 BAMs, 10 threads: 22 min, 0.4 GB). Sites closer than `kPad` (1 kb) to the left edge of a
+  read stretch, or outside the chunk cores (100%-blacklisted chunks are pruned), are left out.
+  JaBbA before June 2026 ignores hets whose contigs carry `chr` (see README).
+  hetpileups itself drops the first record of its site VCF (header-skipping loop); svaba
+  counts it, so one extra row against `Pileups.R` output is expected.
 - `src/SGA/` — String Graph Assembler sources (vendored).
 - `SeqLib/` — vendored htslib/bwa/fermi-lite wrapper used for BAM I/O,
   alignment, and assembly primitives. See "Build system" for how its flags

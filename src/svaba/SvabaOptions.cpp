@@ -131,6 +131,20 @@ Output & DBs:
                           mappability covariate. Without it, mappability is
                           estimated per bin from the share of fragments at
                           MAPQ >= 20.
+      --jabba-hets <FILE> Also write allele counts at known SNP sites for
+                          JaBbA (${ID}.jabba.hets.txt.gz; pass to `jba` as
+                          --hets), counted in the same pass. FILE lists
+                          biallelic SNPs, e.g. hapmap_3.3.hg38.vcf.gz: a VCF,
+                          or chrom / 0-based start / end / ref / alt; may be
+                          gzipped. Counting follows mskilab's hetpileups.
+                          Needs a tumor and a normal BAM: JaBbA picks the
+                          heterozygous sites from the normal counts, so no
+                          file is written for a tumor-only run. Turns
+                          --jabba on. One file per tumor BAM, each with the
+                          pooled normal counts. For BAMs of an existing run,
+                          see `svaba jabba-hets`.
+      --jabba-hets-all    With --jabba-hets, write every site read, not only
+                          those where the normal shows both alleles.
       --dump-reads        Emit per-read debug/visualization outputs
                           (off by default; large output on deep samples).
                           Four files are produced by this flag together:
@@ -229,6 +243,8 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
     {"jabba",      no_argument,             nullptr,  1820},
     {"jabba-window", required_argument,     nullptr,  1821},
     {"jabba-map",  required_argument,       nullptr,  1822},
+    {"jabba-hets", required_argument,       nullptr,  1823},
+    {"jabba-hets-all", no_argument,         nullptr,  1824},
     {nullptr,0,nullptr,0}
   };
 
@@ -339,6 +355,8 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
       case 1820: o.jabba = true; break;
       case 1821: o.jabbaWindow = std::stoi(optarg); break;
       case 1822: o.jabbaMap = optarg; break;
+      case 1823: o.jabbaHets = optarg; o.jabba = true; break;
+      case 1824: o.jabbaHetsAll = true; break;
 
       case '?':
       default:
