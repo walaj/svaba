@@ -7,7 +7,7 @@
 #include <stdexcept>
 
 #include "SvabaLogger.h"
-#include "SvabaAssemblerConfig.h"  // SVABA_ASSEMBLER_FERMI for SGA guards
+#include "SvabaAssemblerConfig.h"  // svaba::kAssemblerName
 #include "R2CDatabase.h"           // R2CDatabase::available() for the --dump-reads warning
 
 void SvabaOptions::printUsage() {
@@ -33,22 +33,9 @@ Mode:
       --discordant-only   Skip assembly, only discordants
       --override-ref-check
                          Skip BAM vs REF compatibility check
-)"
-#if !SVABA_ASSEMBLER_FERMI
-  // SGA-specific knobs. Only surface them to --help when svaba was
-  // compiled with SGA as the active assembler (see
-  // SvabaAssemblerConfig.h). The option codes themselves still parse
-  // under fermi — they just get ignored.
-            << R"(
-Assembly (SGA):
-      --min-overlap <bp>  Minimum read overlap for SGA
-      --error-rate <f>    SGA fractional error rate
-      --rounds <N>        Number of assembly rounds
-)"
-#endif
-            << R"(
+
 Error-correction:
-      --ec-type <s|f|0>   s=SGA k-mer; f=Fermi BFC; 0=off
+      --ec-type <f|0>     f=Fermi BFC (default); 0=off
       --ec-subsample <f>  Fraction to sample for EC learning
 
 Discordant clustering:
@@ -197,9 +184,6 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
     {"all-contigs",      no_argument,       nullptr,  1002},
     {"discordant-only",  no_argument,       nullptr,  1003},
     {"override-ref-check",no_argument,      nullptr,  1004},
-    {"min-overlap", required_argument,     nullptr,  1100},
-    {"error-rate", required_argument,      nullptr,  1101},
-    {"rounds",     required_argument,      nullptr,  1102},
     {"ec-type",    required_argument,      nullptr,  1200},
     {"ec-subsample",required_argument,     nullptr,  1201},
     {"disc-sd",    required_argument,      nullptr,  1300},
@@ -266,11 +250,12 @@ SvabaOptions SvabaOptions::parse(int argc, char** argv) {
       case 1003: o.discClusterOnly  = true; break;
       case 1004: o.overrideRefCheck = true; break;
 
-      case 1100: o.sgaMinOverlap    = std::stoi(optarg); break;
-      case 1101: o.sgaErrorRate     = std::stof(optarg); break;
-      case 1102: o.sgaNumRounds     = std::stoi(optarg); break;
-
-      case 1200: o.ecCorrectType    = optarg;           break;
+      case 1200:
+        o.ecCorrectType = optarg;
+        if (o.ecCorrectType != "f" && o.ecCorrectType != "0")
+          throw std::runtime_error("--ec-type must be f (BFC) or 0 (off); the SGA "
+                                   "k-mer corrector (s) is no longer part of svaba");
+        break;
       case 1201: o.ecSubsample      = std::stod(optarg); break;
 
       case 1300: o.sdDiscCutoff     = std::stod(optarg); break;
@@ -439,14 +424,6 @@ void SvabaOptions::printLogger(SvabaLogger& logger) const {
   logger.log(verbose > 1, true, "    Error correction mode: ",          ecCorrectType);
   logger.log(verbose > 1, true, "    Subsample-rate for correction learning: ", ecSubsample);
   logger.log(verbose > 1, true, "    Assembler: ", svaba::kAssemblerName);
-#if !SVABA_ASSEMBLER_FERMI
-  // SGA-only parameters; don't confuse fermi-build operators with
-  // values they can't tune without recompiling.
-  logger.log(verbose > 1, true, "    ErrorRate (SGA): ",
-             (sgaErrorRate < 0.001f ? std::string("EXACT (0)")
-                                        : std::to_string(sgaErrorRate)));
-  logger.log(verbose > 1, true, "    Num assembly rounds (SGA): ",     sgaNumRounds);
-#endif
   logger.log(verbose > 1, true, "    Discordant SD cutoff (tumor): ",  sdDiscCutoff);
   logger.log(verbose > 1, true, "    Discordant SD cutoff (normal): ", sdDiscCutoffNormal);
   logger.log(verbose > 1, true, "    Minimum number of reads for mate lookup: ", mateLookupMin);

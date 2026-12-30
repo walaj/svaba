@@ -31,6 +31,22 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Removed
+- The vendored String Graph Assembler (`src/SGA`, 236 files) and svaba's
+  interfaces to it (`SvabaAssemblerEngine`, `SvabaOverlapAlgorithm`,
+  `SvabaASQG`, `SvabaAssemble`, `KmerFilter`). svaba 2.x has assembled with
+  fermi-lite only; SGA was reachable only by compiling with
+  `-DSVABA_ASSEMBLER_FERMI=0`, which is now a compile error. Calls are
+  unchanged. `gzstream` (the gz output stream svaba uses for its tables)
+  moved from `src/SGA/Util` to `src/svaba`.
+- `--min-overlap`, `--error-rate` and `--rounds` (SGA parameters; parsed and
+  ignored since 2.0) are no longer accepted.
+- `--ec-type s` (SGA k-mer correction) is rejected. It had no corrector
+  behind it in 2.x and silently ran with no error correction, like
+  `--ec-type 0`. The accepted values are `f` (BFC, the default) and `0`.
+- The `SGA minOverlap` figure and the `seedLength` line are gone from the
+  startup log.
+
 ### Fixed
 - `--jabba`: the GC / mappability correction under-corrected libraries with
   strong GC bias (a low-GC to high-GC depth ratio of 0.89 -> 1.31 stayed at

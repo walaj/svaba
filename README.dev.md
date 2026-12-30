@@ -26,20 +26,13 @@ Sanity-check the flags that actually reached the compiler:
 "Build system" section of `CLAUDE.md` for the full story on the `-O2`
 hardcoding.
 
-### Assembler selection
+### Assembler
 
-By default svaba assembles with **fermi-lite** (ropebwt2-based, the faster
-path). The vendored SGA (String Graph Assembler) is still fully supported but
-off by default — switch it on at compile time:
-
-```bash
-cmake .. -DSVABA_ASSEMBLER_FERMI=0
-make -j
-```
-
-The choice is a single compile-time symbol in
-`src/svaba/SvabaAssemblerConfig.h`. Runtime logs report the active assembler
-under `svaba::kAssemblerName`.
+svaba assembles with **fermi-lite** (ropebwt2-based). The String Graph
+Assembler (SGA) that svaba 1.x used, and the `-DSVABA_ASSEMBLER_FERMI=0`
+build that selected it, were removed in December 2026; that flag is now a
+compile error. `src/svaba/SvabaAssemblerConfig.h` holds only the assembler
+name used in logs and contig names (`svaba::kAssemblerName`, `kAssemblerTag`).
 
 ## jemalloc (Linux, high thread count)
 

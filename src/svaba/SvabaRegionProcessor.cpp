@@ -26,7 +26,6 @@ extern "C" {
 #include "SeqLib/BamRecord.h"
 
 #include "SvabaRead.h"
-#include "SvabaAssemblerEngine.h"
 
 using SeqLib::GenomicRegion;
 using SeqLib::GRC;
@@ -835,10 +834,8 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 		region); 
   
   // set the contig prefix
-  // Include the active assembler tag (fermi / sga) so that contig names
-  // carry a record of which engine produced them, e.g.
+  // Contig names carry the assembler tag, e.g.
   //   c_fermi_chr12_18000000_20000000_0
-  //   c_sga_chr12_18000000_20000000_0
   string ctg_prefix = svaba::contigWindowPrefix(region, sc.header);
   
   // where to store the AlignedContigs for this region 
@@ -880,40 +877,6 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   }
 
   if (!replay_contigs) {
-#ifndef FERMI  
-  {
-    //    std::cerr << " SGA" << std::endl;
-    svabaAssemblerEngine engine(ctg_prefix, sc.opts.sgaErrorRate,
-				sc.opts.sgaMinOverlap,
-				sc.readlen);
-
-    size_t dbg = 0;
-    for (const auto& [_, walker] : unit.walkers) {
-
-      //debug
-      // if (region.pos1 == 4287501) {
-      // 	for (const auto& r : walker->reads)
-      // 	  std::cout << " RSEQ " << r->CorrectedSeq() << std::endl;
-      // }
-      
-      engine.fillReadTable(walker->reads);
-      dbg += walker->reads.size();
-    }
-    
-    sc.logger.log(sc.opts.verbose > 1, false, 
-		  "...assembling reads with SGA");
-    
-    // do the actual assembly
-    engine.performAssembly(1/*sc.opts.num_assembly_rounds*/);
-    
-    // retrieve contigs
-    all_unaligned_contigs_this_region = engine.getContigs();
-
-    // if (region.pos1 == 4287501) 
-    //   std::cerr << " contigs " <<
-    // 	all_unaligned_contigs_this_region.size() << std::endl;
-  }
-#else
     {
       //    std::cerr << "FERMI" << std::endl;      
       // build the reads structure
@@ -1001,7 +964,6 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
       free(fseq);
       
     }
-#endif
   } // !replay_contigs
     
   unit.st.contig_count = all_unaligned_contigs_this_region.size();

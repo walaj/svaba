@@ -214,9 +214,6 @@ inline constexpr std::size_t THREAD_READ_LIMIT      = 20'000;
 // -p 24 (whole-genome peak ~15 GB vs ~10 GB) with identical output.
 inline constexpr int         THREAD_CONTIG_LIMIT    =     250;
 
-// from svabaAssemblerEngine
-inline constexpr std::size_t MAX_OVERLAPS_PER_ASSEMBLY = 20'000;
-inline constexpr int         MIN_CONTIG_MATCH           =    35;
 inline constexpr int         MATE_LOOKUP_MIN            =     3;
 inline constexpr int         SECONDARY_CAP              =    10;
 inline constexpr int         MAX_MATE_ROUNDS            =     1;
@@ -374,13 +371,8 @@ class SvabaOptions {
   // measurement, warning and bamqc.tsv but leaves scoring unchanged.
   bool   artifactAdjust     = true;
 
-  // SGA / assembly
-  int    sgaMinOverlap      = 0;
-  float  sgaErrorRate       = 0.0f;
-  int    sgaNumRounds       = 3;
-
   // error correction
-  std::string ecCorrectType = "f";   //s, f, or 0
+  std::string ecCorrectType = "f";   // f (BFC) or 0 (off)
   double      ecSubsample   = 0.50;
 
   // BWA-MEM tuning for the contig-to-genome alignment. Defaults are bwa mem's

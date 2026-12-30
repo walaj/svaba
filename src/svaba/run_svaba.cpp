@@ -31,7 +31,6 @@
 
 #include "SvabaRegionProcessor.h"
 #include "SvabaLogger.h"
-#include "KmerFilter.h"
 #include "vcf.h"
 #include "DBSnpFilter.h"
 #include "SvabaUtils.h"
@@ -43,7 +42,6 @@
 #include "R2CDatabase.h"
 #include "JabbaCoverage.h"
 #include "JabbaHets.h"
-#include "SvabaAssemblerEngine.h"
 #include "SvabaAssemblerConfig.h"
 #include "SeqLib/BamReader.h"
 #include <unordered_set>
@@ -365,12 +363,7 @@ static int runSvabaImpl(int argc, char** argv) {
 
   // report which local-assembly engine was compiled in
   std::cerr << "...local-assembly engine: " << svaba::kAssemblerName
-#if SVABA_ASSEMBLER_FERMI
-            << " (FERMI assembly enabled)"
-#else
-            << " (SGA assembly enabled)"
-#endif
-            << std::endl;
+            << " (FERMI assembly enabled)" << std::endl;
 
   // every input BAM must match the reference header (see checkHeaderCompatibility)
   if (opts.overrideRefCheck)
@@ -654,31 +647,10 @@ static int runSvabaImpl(int argc, char** argv) {
                sc.tag_trim_5p, " bp of 5' soft-clip from each read before assembly",
                (opts.tagTrimOverride >= 0 ? " (forced via --tag-trim)" : " (auto-detected)"));
   
-  // --- set the SGA min overlap if user didn't ---
-  if (opts.sgaMinOverlap == 0) {
-    opts.sgaMinOverlap = std::max(30, int(0.6 * globalReadLen));
-  }
-  
   logger.log(true, true,
     "... found max read length = ", globalReadLen,
-    "; SGA minOverlap = ", opts.sgaMinOverlap,
     "; max MAPQ = ", globalMaxMapQ
   );
-
-  // --- compute seed parameters ---
-  int seedLength, seedStride;
-  {
-    svabaAssemblerEngine tester(
-      "test", opts.sgaErrorRate,
-      opts.sgaMinOverlap,
-      globalReadLen
-    );
-    tester.calculateSeedParameters(
-      globalReadLen,
-      opts.sgaMinOverlap, seedLength, seedStride
-    );
-  }
-  logger.log(opts.verbose > 0, true, "...seedLength = ", seedLength,", readlen=", globalReadLen, ")" );
 
   // FR isize discordant cutoff is now applied per-RG directly in
   // svabaBamWalker::readBam (via getIsizeCutoff), using the same

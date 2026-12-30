@@ -122,15 +122,10 @@ src/svaba/DiscordantCluster.cpp
 src/svaba/DBSnpFilter.cpp
 src/svaba/SvabaUtils.cpp
 src/svaba/svaba.cpp
-src/svaba/SvabaAssemblerEngine.cpp
 src/svaba/tovcf.cpp
 src/svaba/test_svaba.cpp
 src/svaba/vcf.cpp
 src/svaba/DiscordantRealigner.cpp
-src/svaba/SvabaOverlapAlgorithm.cpp
-src/svaba/SvabaASQG.cpp
-src/svaba/SvabaAssemble.cpp
-src/svaba/KmerFilter.cpp
 src/svaba/SvabaThreadUnit.cpp
 src/svaba/SvabaRegionProcessor.cpp
 src/svaba/SvabaBamWalker.cpp
@@ -151,85 +146,12 @@ src/svaba/SvabaLogger.cpp
 src/svaba/SvabaFileLoader.cpp
 src/svaba/MobileElement.cpp
 
-src/SGA/SuffixTools/STCommon.cpp
-src/SGA/SuffixTools/Occurrence.cpp
-src/SGA/SuffixTools/SuffixArray.cpp
-src/SGA/SuffixTools/SuffixCompare.cpp
-src/SGA/SuffixTools/InverseSuffixArray.cpp
-src/SGA/SuffixTools/SACAInducedCopying.cpp
-src/SGA/SuffixTools/BWTAlgorithms.cpp
-src/SGA/SuffixTools/BWTReader.cpp
-src/SGA/SuffixTools/BWTWriter.cpp
-src/SGA/SuffixTools/SAReader.cpp
-src/SGA/SuffixTools/SAWriter.cpp
-src/SGA/SuffixTools/SBWT.cpp
-src/SGA/SuffixTools/RLBWT.cpp
-src/SGA/SuffixTools/BWTWriterBinary.cpp
-src/SGA/SuffixTools/BWTReaderBinary.cpp
-src/SGA/SuffixTools/BWTWriterAscii.cpp
-src/SGA/SuffixTools/BWTReaderAscii.cpp
-src/SGA/SuffixTools/BWTIntervalCache.cpp
-src/SGA/SuffixTools/SampledSuffixArray.cpp
-
-src/SGA/Algorithm/OverlapAlgorithm.cpp
-src/SGA/Algorithm/DPAlignment.cpp
-src/SGA/Algorithm/SearchSeed.cpp
-src/SGA/Algorithm/OverlapBlock.cpp
-src/SGA/Algorithm/SearchHistory.cpp
-src/SGA/Algorithm/OverlapTools.cpp
-
-src/SGA/Bigraph/Bigraph.cpp
-src/SGA/Bigraph/Vertex.cpp
-src/SGA/Bigraph/Edge.cpp
-src/SGA/Bigraph/EdgeDesc.cpp
-
-src/SGA/SGA/OverlapCommon.cpp
-
-src/SGA/SQG/SQG.cpp
-src/SGA/SQG/ASQG.cpp
-
-src/SGA/StringGraph/SGUtil.cpp
-src/SGA/StringGraph/SGAlgorithms.cpp
-src/SGA/StringGraph/SGVisitors.cpp
-src/SGA/StringGraph/CompleteOverlapSet.cpp
-src/SGA/StringGraph/RemovalAlgorithm.cpp
-src/SGA/StringGraph/SGSearch.cpp
-src/SGA/StringGraph/SGWalk.cpp
-
-src/SGA/Util/Util.cpp
-src/SGA/Util/stdaln.c
-src/SGA/Util/Alphabet.cpp
-src/SGA/Util/Contig.cpp
-src/SGA/Util/ReadTable.cpp
-src/SGA/Util/ReadInfoTable.cpp
-src/SGA/Util/SeqReader.cpp
-src/SGA/Util/DNAString.cpp
-src/SGA/Util/Match.cpp
-src/SGA/Util/Pileup.cpp
-src/SGA/Util/Interval.cpp
-src/SGA/Util/SeqCoord.cpp
-src/SGA/Util/QualityVector.cpp
-src/SGA/Util/Quality.cpp
-src/SGA/Util/PrimerScreen.cpp
-src/SGA/Util/CorrectionThresholds.cpp
-src/SGA/Util/ClusterReader.cpp
-src/SGA/Util/QualityTable.cpp
-src/SGA/Util/gzstream.C
-src/SGA/Util/BitChar.cpp
-src/SGA/Util/MultiOverlap.cpp
+src/svaba/gzstream.cpp
 )
 
 include_directories(
     ${CMAKE_CURRENT_BINARY_DIR}
-    src/SGA/Algorithm
-    src/SGA/StringGraph
-    src/SGA/SGA
-    src/SGA/SuffixTools
-    src/SGA/Util
-    src/SGA/SQG
-    src/SGA/Bigraph
     src/svaba
-    src/SGA
 )
 
 # ---------------------------------------------------------------------------

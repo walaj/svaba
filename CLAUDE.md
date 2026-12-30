@@ -17,7 +17,8 @@ Top-level layout:
   realignment, breakpoint scoring, VCF output, and postprocess all live here.
   File-naming convention is **PascalCase** — e.g. `SvabaOptions.cpp`,
   `SvabaOutputWriter.h`. A few intentional exceptions: `refilter.cpp/h`,
-  `run_svaba.cpp`, `svaba.cpp`, `threadpool.h`, `tovcf.cpp`, `vcf.cpp/h`.
+  `run_svaba.cpp`, `svaba.cpp`, `threadpool.h`, `tovcf.cpp`, `vcf.cpp/h`,
+  and the third-party `gzstream.cpp/h`.
 - `src/svaba/JabbaCoverage.cpp/.h` — `--jabba` binned fragment coverage for
   JaBbA (fragCounter's counting rule, GC + mappability loess correction).
   Counted in `svabaBamWalker::readBam` on the main read of each chunk only
@@ -44,7 +45,13 @@ Top-level layout:
   JaBbA before June 2026 ignores hets whose contigs carry `chr` (see README).
   hetpileups itself drops the first record of its site VCF (header-skipping loop); svaba
   counts it, so one extra row against `Pileups.R` output is expected.
-- `src/SGA/` — String Graph Assembler sources (vendored).
+- `src/SGA/` is GONE (Dec 2026): the vendored String Graph Assembler and svaba's
+  interfaces to it (`SvabaAssemblerEngine`, `SvabaOverlapAlgorithm`, `SvabaASQG`,
+  `SvabaAssemble`, `KmerFilter`) were removed; fermi-lite is the only assembler
+  (`-DSVABA_ASSEMBLER_FERMI=0` is a compile error; `--min-overlap`,
+  `--error-rate`, `--rounds` and `--ec-type s` are rejected). The one piece
+  still in use, the third-party `gzstream` (LGPL), now lives at
+  `src/svaba/gzstream.{h,cpp}`. Everything under `src/` is now `src/svaba`.
 - `SeqLib/` — vendored htslib/bwa/fermi-lite wrapper used for BAM I/O,
   alignment, and assembly primitives. See "Build system" for how its flags
   get set.
@@ -136,7 +143,7 @@ extract-pairs FASTA/counts work this cycle).
 
 `cmake -B build && cmake --build build` defaults to `CMAKE_BUILD_TYPE =
 RelWithDebInfo`, which gives you **`-O2 -g -DNDEBUG -fno-omit-frame-pointer`**
-for the svaba/SeqLib/SGA C++ code. Not O0, not O3.
+for the svaba/SeqLib C++ code. Not O0, not O3.
 
 Critical gotcha: **the `-O2` is hardcoded across all of the vendored
 submodules**, and CMake's build-type doesn't reach them:
@@ -1842,7 +1849,7 @@ Gotcha that bit us twice: `PositionEnd()` = `bam_endpos` = the 0-based coord
   the artifact model. These names are used consistently throughout this
   file.
 - **Option codes** in `SvabaOptions.cpp::longOpts`: 1001-1099 = mode,
-  1100s = assembly, 1200s = EC, 1300s = discordant, 1400s = filter,
+  1100s = assembly (unused since the SGA options went), 1200s = EC, 1300s = discordant, 1400s = filter,
   1500 = chunking, 1600s = bwa-mem tuning, 1700s = output/DBs, 1800 =
   dump-reads. Keep the ranges coherent when adding new options.
 

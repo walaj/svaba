@@ -35,8 +35,8 @@ The binary lands at `build/svaba`. For a non-standard htslib, pass
 (prefix `/usr/local`, override with `-DCMAKE_INSTALL_PREFIX`).
 
 Build type defaults to `RelWithDebInfo` (`-O2 -g -DNDEBUG`). See
-[README.dev.md](./README.dev.md) for `-O3 -mcpu=native` tuning (5–15% faster),
-the fermi-lite/SGA assembler switch, and jemalloc (10–20% faster on Linux at
+[README.dev.md](./README.dev.md) for `-O3 -mcpu=native` tuning (5–15% faster)
+and jemalloc (10–20% faster on Linux at
 high thread counts).
 
 When sqlite3 isn't found, svaba builds fine but `--dump-reads` skips the
