@@ -14,6 +14,12 @@
 #include <vector>
 #include <cassert>
 #include <zlib.h>   // labeled --annotation BED parsing (plain + gz)
+#include <cctype>
+#include <filesystem>
+#include <stdexcept>
+#include <system_error>
+#include <htslib/hts.h>
+#include <htslib/sam.h>
 
 #include "SeqLib/GenomicRegion.h"
 #include "SeqLib/UnalignedSequence.h"
@@ -34,6 +40,7 @@
 
 #include "SvabaFileLoader.h"
 #include "SvabaOutputWriter.h"
+#include "R2CDatabase.h"
 #include "JabbaCoverage.h"
 #include "JabbaHets.h"
 #include "SvabaAssemblerEngine.h"
@@ -106,8 +113,87 @@ using std::make_shared;
 constexpr inline int log_level = 1;
 
 // forward declaration, need non-static and not in
-// anonymous namespace to keep external linkage
-void  runsvaba       (int argc, char** argv);
+// anonymous namespace to keep external linkage.
+// Returns the process exit status (EXIT_SUCCESS / EXIT_FAILURE).
+int   runsvaba       (int argc, char** argv);
+
+// Every -t / -n BAM must open and have an index: svaba reads by region, in
+// learning and in every window. Without this check a missing .bai went
+// unnoticed (learning reported 0 reads) until the first worker aborted, after
+// the BWA index had been loaded and the outputs truncated.
+static void checkBamsIndexed(const SvabaOptions& opts) {
+  for (const auto& [pref, path] : opts.bams) {
+    htsFile* fp = hts_open(path.c_str(), "r");
+    if (!fp)
+      throw std::runtime_error("cannot open BAM/CRAM " + path + " (" + pref + ")");
+    hts_idx_t* idx = sam_index_load(fp, path.c_str());
+    hts_close(fp);
+    if (!idx)
+      throw std::runtime_error("no index found for " + path + " (" + pref +
+			       "); svaba needs one, make it with `samtools index`");
+    hts_idx_destroy(idx);
+  }
+}
+
+// Per-thread --dump-reads files left by an earlier run with this analysis
+// id: ID.thread<N>.r2c.db (+ -wal / -shm) and ID.thread<N>.<kind>.bam. The
+// BAM writers truncate their own file, but SQLite appends to a database that
+// is already there (a rerun then aborted on a duplicate contig name, or
+// quietly kept the old rows), and files of threads this run does not start
+// (an earlier run with more threads) stayed behind for `svaba postprocess`
+// to merge into this run's outputs. An ID.r2c.db that is a half-finished
+// postprocess merge of those files goes too: it can never be completed.
+static void removeStaleThreadFiles(const SvabaOptions& opts, SvabaLogger& logger) {
+  namespace fs = std::filesystem;
+  const fs::path idp(opts.analysisId);
+  const fs::path dir = idp.has_parent_path() ? idp.parent_path() : fs::path(".");
+  const std::string stem = idp.filename().string() + ".thread";
+  static const char* const kSuffix[] = {
+    ".r2c.db", ".r2c.db-wal", ".r2c.db-shm",
+    ".discordant.bam", ".corrected.bam", ".weird.bam"
+  };
+
+  std::vector<fs::path> stale;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (name.compare(0, stem.size(), stem) != 0)
+      continue;
+    size_t k = stem.size();
+    while (k < name.size() && std::isdigit(static_cast<unsigned char>(name[k])))
+      ++k;
+    if (k == stem.size())   // no thread number
+      continue;
+    const std::string rest = name.substr(k);
+    for (const char* sfx : kSuffix)
+      if (rest == sfx) {
+	stale.push_back(it->path());
+	break;
+      }
+  }
+  size_t removed = 0;
+  for (const auto& f : stale) {
+    std::error_code rec;
+    if (fs::remove(f, rec))
+      ++removed;
+    else
+      logger.log(true, true, "WARNING: could not remove stale per-thread file ", f.string());
+  }
+  if (removed)
+    logger.log(true, true, "...removed ", removed, " per-thread --dump-reads file(s) left by "
+	       "an earlier run with analysis id ", opts.analysisId);
+
+  const std::string merged = opts.analysisId + ".r2c.db";
+  std::error_code mec;
+  if (fs::exists(merged, mec) && R2CDatabase::merge_in_progress(merged)) {
+    for (const char* sfx : {"", "-wal", "-shm"}) {
+      std::error_code rec;
+      fs::remove(merged + sfx, rec);
+    }
+    logger.log(true, true, "...removed ", merged, ": an unfinished postprocess merge "
+	       "of an earlier run with this analysis id");
+  }
+}
 
 struct SvabaBatchWorkItem {
   // batch of region + unique region ID pairs
@@ -122,7 +208,15 @@ struct SvabaBatchWorkItem {
   // call operator matching SvabaWorkItem signature
   bool operator()(svabaThreadUnit& unit, size_t threadId) const {
     for (auto& [region, id] : items) {
-      processor.process(region, unit, threadId);
+      // name the region in whatever goes wrong inside it (the pool's worker
+      // loop catches this and ends the run with a non-zero exit)
+      try {
+	processor.process(region, unit, threadId);
+      } catch (const std::exception& e) {
+	throw std::runtime_error("region " + region.ToString(unit.sc.header) + ": " + e.what());
+      } catch (...) {
+	throw std::runtime_error("region " + region.ToString(unit.sc.header) + ": unknown exception");
+      }
     }
     return true;
   }
@@ -210,7 +304,7 @@ void makeVCFs(SvabaSharedConfig& sc) {
 
 }
 
-void runsvaba(int argc, char** argv) {
+static int runSvabaImpl(int argc, char** argv) {
 
   // parse command line
   SvabaOptions opts;
@@ -218,7 +312,7 @@ void runsvaba(int argc, char** argv) {
     opts = SvabaOptions::parse(argc, argv);
     if (opts.help) {
       SvabaOptions::printUsage();
-      return;
+      return EXIT_SUCCESS;
     }
     // contig-to-genome alignment scoring (--bw-*): check here so a bad value
     // is a clear message at startup, not an exception in a worker thread
@@ -232,8 +326,12 @@ void runsvaba(int argc, char** argv) {
   }
   catch (const std::exception& e) {
     std::cerr << "ERROR: " << e.what() << "\n";
-    return;
+    return EXIT_FAILURE;
   }
+
+  // before anything is loaded or written: the input BAMs open and are indexed
+  // (throws; runsvaba() prints the message and returns a failure status)
+  checkBamsIndexed(opts);
 
   // instantiate logger, options, writer here.
   // its just easier then to store refernce in SvabaSharedConfig
@@ -250,9 +348,12 @@ void runsvaba(int argc, char** argv) {
   // get the dictionary from reference
   BamHeader bwa_header = bwa_idx->HeaderFromIndex();
   
-  // open the writer
+  // The writer is only constructed here. Its outputs are opened (created or
+  // truncated) by writer.init() further down, right before the workers
+  // start: after the startup checks and after the --learn-only return, so
+  // neither a failed check nor a learn-only call that reuses an analysis id
+  // wipes the bps / discordant / runtime / contigs files of a finished run.
   SvabaOutputWriter writer(logger, opts);
-  writer.init(opts.analysisId, bwa_header);
 
   // shared information to be passed around thread units
   SvabaSharedConfig sc(logger, opts, writer);
@@ -522,7 +623,7 @@ void runsvaba(int argc, char** argv) {
     else
       logger.log(true, true, "--learn-only: learning done but no --bam-params FILE "
                  "was given, so nothing was written. Exiting.");
-    return;
+    return EXIT_SUCCESS;
   }
 
   // --- report what we learned ---
@@ -663,12 +764,33 @@ void runsvaba(int argc, char** argv) {
     logger.log(true, true, "--jabba-hets: ", msg);
   }
 
+  // every check has passed: from here on this run owns the outputs of its
+  // analysis id. Clear out per-thread files of an earlier run, then open
+  // (create / truncate) the shared outputs.
+  removeStaleThreadFiles(opts, logger);
+  writer.init(opts.analysisId, bwa_header);
+
   // send the jobs to the queue
   logger.log(true, true, "Starting detection pipeline");
   sendThreads(regionsToRun, sc); 
 
-  // close the writer
-  writer.close();
+  // close the shared outputs and find out whether they were written in full
+  std::string unwritten;
+  const bool closed_ok = writer.close(unwritten);
+
+  // a worker thread hit an error (it has been logged), or a per-thread file
+  // could not be closed: no completion banner, non-zero exit
+  if (sc.run_failed.load()) {
+    logger.log(true, true, "ERROR: svaba run failed -- ", sc.failMessage());
+    logger.log(true, true, "ERROR: the outputs for ", opts.analysisId,
+	       " are incomplete; do not run postprocess on them");
+    return EXIT_FAILURE;
+  }
+  if (!closed_ok) {
+    logger.log(true, true, "ERROR: could not finish writing ", unwritten,
+	       " (disk full?); the outputs for ", opts.analysisId, " are incomplete");
+    return EXIT_FAILURE;
+  }
 
   // --jabba: correct and write the binned coverage
   if (sc.jabba)
@@ -728,6 +850,20 @@ void runsvaba(int argc, char** argv) {
   }
   logger.log(true, true, stars);
   logger.log(true, true, "");
+  return EXIT_SUCCESS;
 }
 
-
+// `svaba run`. Everything the run throws on its main thread (bad options,
+// an unreadable --annotation / --me-fasta / region file, an input BAM with no
+// index, ...) ends here as one ERROR line and a failure status; these used to
+// be either an abort or, for option errors, exit status 0.
+int runsvaba(int argc, char** argv) {
+  try {
+    return runSvabaImpl(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "ERROR: " << e.what() << std::endl;
+  } catch (...) {
+    std::cerr << "ERROR: svaba run stopped on an unknown exception" << std::endl;
+  }
+  return EXIT_FAILURE;
+}

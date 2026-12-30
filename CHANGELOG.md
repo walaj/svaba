@@ -40,6 +40,56 @@ and svaba follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   until the curve settles. Outlying bins are also now trimmed by corrected
   rather than raw depth: in a biased library the lowest raw counts are just
   the bins at one end of the GC range.
+- `svaba run` now exits non-zero when it did not produce its outputs. Before,
+  it exited 0 after an option error (missing `-G`, unreadable `--annotation`
+  or `--me-fasta`), and also when `bps.txt.gz`, `discordant.txt.gz`,
+  `runtime.txt` or `contigs.bam` could not be written (full disk): the run
+  printed its completion banner over truncated files. Write errors on these
+  and on the per-thread `--dump-reads` files are now checked; the run stops,
+  names the file and exits 1.
+- A failure inside a worker thread (unreadable BAM region, write error,
+  database error) no longer ends in `std::terminate`. The first error is
+  logged with its region, the other workers stop taking regions, and
+  `svaba run` exits 1 without the completion banner.
+- An input BAM with no index is rejected at startup, before the BWA index is
+  loaded and before any output file is opened. Before, the run truncated the
+  outputs of an earlier run with the same `-a` and then aborted in a worker.
+- `--learn-only` no longer opens (and so truncates) `bps.txt.gz`,
+  `discordant.txt.gz`, `runtime.txt` and `contigs.bam` of a finished run with
+  the same `-a`. Output files are now opened after all startup checks.
+- Thread safety: the set of read groups already warned about
+  (`getIsizeCutoff`) was read and written by all workers with no lock. A BAM
+  whose reads carry a read group that insert-size learning did not sample
+  makes every worker insert into it at once. Now locked. The region counter
+  is atomic and each BAM walker has its own copy of the read filter (its
+  pass/fail counters were shared). Calls are unchanged.
+- `--dump-reads`, `r2c.db`: reads that are also written to
+  `discordant.bam` got a doubled name prefix in `reads.read_id`
+  (`t001_83_t001_83_...`) and, because the doubled name matched nothing,
+  `support = none` with empty `split_bps` / `disc_bps`. No row had
+  `support = disc` or `both`. The database rows are now written before the
+  reads are renamed for the dump BAMs. Databases from 2.x runs up to this
+  fix lack discordant support, and they also show `none` for split-supporting
+  reads that were written to `discordant.bam` (about 5% of the split rows on
+  a simulated 30x pair). Rows with a normal `read_id` are correct.
+- `--dump-reads`, `r2c.db`: rows are committed with each batch of regions a
+  thread flushes. Before, each per-thread database held one transaction for
+  the whole run: nothing was readable or recoverable until the end, the
+  write-ahead log grew to the size of the data (85 GB per thread on a
+  7-BAM genome), and the final commit and checkpoint took 2.5 hours.
+- `svaba run` removes per-thread `--dump-reads` files
+  (`ID.thread<N>.{r2c.db,discordant.bam,corrected.bam}`) left by an earlier
+  run with the same `-a`. Before, a rerun appended to the old databases and
+  aborted on the first repeated contig name, and files of higher-numbered
+  threads from a run with more threads were merged into the new result by
+  postprocess.
+- `svaba postprocess`: the merge of the per-thread `r2c.db` files can be
+  restarted. Each source is recorded in the target in the same transaction
+  as its rows and is deleted as soon as that transaction commits (so the
+  merge no longer needs room for a second copy of everything). A rerun after
+  an interrupted merge continues with the files that are left; before, it
+  deleted the half-merged target and started from the remaining files,
+  silently losing the rows of the file that had been renamed to the target.
 
 ### Added
 - `svaba jabba-cov -i IN -o OUT` redoes the correction of an existing

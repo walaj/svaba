@@ -91,6 +91,11 @@ class svabaBamWalker: public SeqLib::BamReader {
   /// Return the per-RG isize discordant cutoff, lazily cached.
   int getIsizeCutoff(const std::string& RG);
 
+  // This walker's own copy of the read-filter rules (sc.mr). isValid() counts
+  // every read it tests, so one shared object put all worker threads on the
+  // same counters; the rules themselves are identical in every copy.
+  SeqLib::Filter::ReadFilterCollection mr_;
+
   // should we store the mate regions?
   bool get_mate_regions = true;
 

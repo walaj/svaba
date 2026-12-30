@@ -1,6 +1,9 @@
 #include "SvabaThreadUnit.h"
 #include "SvabaOutputWriter.h"
 
+#include <stdexcept>
+#include <string>
+
 #if defined(__GLIBC__)
   #include <malloc.h>
 #endif
@@ -73,7 +76,8 @@ svabaThreadUnit::svabaThreadUnit(SvabaSharedConfig& sc_,
     
     // instantiate a new BAM walker
     auto [it, inserted] = walkers.try_emplace(pref, std::make_shared<svabaBamWalker>(sc));
-    it->second->Open(path);
+    if (!it->second->Open(path))
+      throw std::runtime_error("cannot open BAM " + path + " (" + pref + ")");
     it->second->SetPrefix(pref);
   }
 
@@ -244,32 +248,41 @@ bool svabaThreadUnit::MemoryLimit(size_t readLimit, size_t contLimit) const {
 
 svabaThreadUnit::~svabaThreadUnit() {
 
-  //
-  if (sc.opts.dump_weird_reads) {
-    auto it = writers.find("w");
-    it->second->Close();
-  }
+  // A destructor must not throw (this one also runs while a worker's
+  // exception unwinds), so a failed close is recorded with sc.fail() and
+  // `svaba run` exits non-zero.
+  auto closeWriter = [this](const char* key, const char* what) {
+    auto it = writers.find(key);
+    if (it == writers.end() || !it->second)
+      return;
+    if (!it->second->Close())
+      sc.fail(std::string("could not finish writing ") + sc.opts.analysisId +
+	      ".thread" + std::to_string(threadId) + "." + what + ".bam");
+  };
 
-  //
-  if (sc.opts.dump_corrected_reads) {
-    auto it = writers.find("c");
-    it->second->Close();
-  }
-
-  //
-  if (sc.opts.dump_discordant_reads) {
-    auto it = writers.find("d");
-    it->second->Close();
-  }
+  if (sc.opts.dump_weird_reads)
+    closeWriter("w", "weird");
+  if (sc.opts.dump_corrected_reads)
+    closeWriter("c", "corrected");
+  if (sc.opts.dump_discordant_reads)
+    closeWriter("d", "discordant");
 
   // SvABA2.0 v4: commit + close the per-thread r2c SQLite database if
   // it was opened. The unique_ptr is null when dump_alignments was off.
-  // commit() flushes the open transaction; the dtor (called when the
-  // unique_ptr goes out of scope) finalizes prepared statements and
-  // closes the sqlite3 handle.
+  // Rows are committed after every writeUnit() batch, so this commit only
+  // ends the last (empty) transaction; close() then lets SQLite fold what
+  // is left of the write-ahead log into the .db file.
   if (r2c_db_) {
-    r2c_db_->commit();
-    r2c_db_->close();
+    try {
+      r2c_db_->commit();
+      r2c_db_->close();
+    } catch (const std::exception& e) {
+      sc.fail(std::string("could not finish writing ") + sc.opts.analysisId +
+	      ".thread" + std::to_string(threadId) + ".r2c.db: " + e.what());
+    } catch (...) {
+      sc.fail(std::string("could not finish writing ") + sc.opts.analysisId +
+	      ".thread" + std::to_string(threadId) + ".r2c.db");
+    }
   }
 
 }

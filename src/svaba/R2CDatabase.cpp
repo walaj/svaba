@@ -165,6 +165,68 @@ void R2CDatabase::commit() {
   }
 }
 
+void R2CDatabase::commit_and_begin() {
+  if (!open_ || !db_) return;
+  exec("COMMIT;");
+  exec("BEGIN TRANSACTION;");
+}
+
+// 'text' as an SQL string literal
+static std::string sqlQuote(const std::string& text) {
+  std::string q = "'";
+  for (char c : text) {
+    q.push_back(c);
+    if (c == '\'') q.push_back('\'');
+  }
+  q.push_back('\'');
+  return q;
+}
+
+bool R2CDatabase::has_row(const std::string& sql) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK)
+    throw std::runtime_error(std::string("R2CDatabase: prepare failed: ") +
+                             sqlite3_errmsg(db_) + " [SQL: " + sql + "]");
+  const int rc = sqlite3_step(st);
+  sqlite3_finalize(st);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+    throw std::runtime_error(std::string("R2CDatabase: query failed: ") +
+                             sqlite3_errmsg(db_) + " [SQL: " + sql + "]");
+  return rc == SQLITE_ROW;
+}
+
+void R2CDatabase::begin_merge_log(const std::string& self_name) {
+  if (!open_ || !db_)
+    throw std::runtime_error("R2CDatabase::begin_merge_log: database not open");
+  exec("CREATE TABLE IF NOT EXISTS merge_sources (name TEXT PRIMARY KEY);");
+  exec(("INSERT OR IGNORE INTO merge_sources (name) VALUES (" +
+        sqlQuote(self_name) + ");").c_str());
+}
+
+void R2CDatabase::end_merge_log() {
+  if (!open_ || !db_) return;
+  exec("DROP TABLE IF EXISTS merge_sources;");
+}
+
+bool R2CDatabase::merge_in_progress(const std::string& path) {
+  // READWRITE without CREATE: a missing file is "no", and a database left
+  // by a killed merge can still replay its write-ahead log.
+  sqlite3* db = nullptr;
+  if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return false;
+  }
+  sqlite3_stmt* st = nullptr;
+  bool found = false;
+  if (sqlite3_prepare_v2(db,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_sources';",
+        -1, &st, nullptr) == SQLITE_OK)
+    found = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  sqlite3_close(db);
+  return found;
+}
+
 void R2CDatabase::checkpoint_truncate() {
   if (!open_ || !db_) return;
   // PRAGMA wal_checkpoint(TRUNCATE):
@@ -187,9 +249,18 @@ void R2CDatabase::checkpoint_truncate() {
   exec("BEGIN TRANSACTION;");
 }
 
-void R2CDatabase::merge_from(const std::string& other_path) {
+bool R2CDatabase::merge_from(const std::string& other_path,
+                             const std::string& log_name) {
   if (!open_ || !db_)
     throw std::runtime_error("R2CDatabase::merge_from: database not open");
+
+  // already merged by an earlier postprocess that was interrupted before it
+  // could delete this source: its rows are in, do not copy them again
+  if (!log_name.empty()) {
+    exec("CREATE TABLE IF NOT EXISTS merge_sources (name TEXT PRIMARY KEY);");
+    if (has_row("SELECT 1 FROM merge_sources WHERE name = " + sqlQuote(log_name) + ";"))
+      return false;
+  }
 
   // SQLite restriction worth knowing about: DETACH DATABASE fails while
   // there's an active transaction that has touched the attached
@@ -243,6 +314,10 @@ void R2CDatabase::merge_from(const std::string& other_path) {
       exec("INSERT OR IGNORE INTO main.contigs SELECT * FROM src.contigs;");
       // reads has no uniqueness constraint, so a plain INSERT is fine.
       exec("INSERT INTO main.reads SELECT * FROM src.reads;");
+      // list the source in the same transaction as its rows
+      if (!log_name.empty())
+        exec(("INSERT INTO main.merge_sources (name) VALUES (" +
+              sqlQuote(log_name) + ");").c_str());
       exec("COMMIT;");
       inserted_ok = true;
     } catch (...) {
@@ -268,6 +343,7 @@ void R2CDatabase::merge_from(const std::string& other_path) {
 
   // Reopen the outer txn for any subsequent merge_from / commit() call.
   exec("BEGIN TRANSACTION;");
+  return true;
 }
 
 void R2CDatabase::close() {
@@ -396,8 +472,13 @@ void R2CDatabase::insert_read(const std::string&, const std::string&,
                               const std::string&, const std::string&,
                               double, double, const std::string&) {}
 void R2CDatabase::commit() {}
+void R2CDatabase::commit_and_begin() {}
 void R2CDatabase::checkpoint_truncate() {}
-void R2CDatabase::merge_from(const std::string&) {}
+bool R2CDatabase::merge_from(const std::string&, const std::string&) { return false; }
+void R2CDatabase::begin_merge_log(const std::string&) {}
+void R2CDatabase::end_merge_log() {}
+bool R2CDatabase::merge_in_progress(const std::string&) { return false; }
+bool R2CDatabase::has_row(const std::string&) { return false; }
 void R2CDatabase::close() {}
 void R2CDatabase::exec(const char*) {}
 

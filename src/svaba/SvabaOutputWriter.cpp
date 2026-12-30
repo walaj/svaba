@@ -10,6 +10,7 @@
 #include <htslib/sam.h>
 
 #include <mutex>
+#include <stdexcept>
 
 using namespace std;
 
@@ -50,6 +51,7 @@ void SvabaOutputWriter::init(const string& analysis_id,
 
   // keep a local reference to the header
   bam_header_ = b_header;
+  analysis_id_ = analysis_id;
 
   // open our gzipped text outputs
   //
@@ -162,6 +164,51 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
     stamp_tag(rec, "bz", unit.all_cnames_by_name, key);
   };
 
+  // SvABA2.0 v4: per-thread r2c.db write path.
+  //
+  // Runs FIRST, before the per-thread BAM blocks below: those rename each
+  // discordant read to its unique name (SetQname(UniqueName())), and
+  // AlignedContig::writeToR2cDb builds UniqueName() again. Written after the
+  // rename, such a read got a doubled prefix as read_id, matched none of the
+  // support lists, and was stored with support = none and empty
+  // split_bps / disc_bps.
+  //
+  // Happens BEFORE writeMutex_ is acquired because unit.r2c_db_ is a
+  // thread-local SQLite handle (not shared across threads) — no
+  // coordination needed, and keeping the inserts out from under the
+  // shared mutex lets all N threads insert in parallel into their own
+  // .db files. Mirrors the per-thread BAM writes below, which also run
+  // outside the lock.
+  //
+  // Two gates: (1) opts.dump_alignments must be on; (2) unit.r2c_db_
+  // must actually be allocated. The second gate covers the
+  // build-without-sqlite case — SvabaThreadUnit's ctor checks
+  // R2CDatabase::available() before allocating, so the unique_ptr stays
+  // null and we silently skip r2c.db writes. (The user already got a
+  // one-line startup warning when --dump-reads was parsed.)
+  if (opts.dump_alignments && unit.r2c_db_) {
+    bool wrote_any = false;
+    for (const auto& alc : unit.master_alc) {
+      // --r2c-min-somlod gate: keep r2c.db small by writing only contigs whose
+      // max breakpoint somlod (LO_s) is strictly above the threshold. Default
+      // -1e9 => everything passes (LO_s defaults to 0). `--r2c-min-somlod 0`
+      // keeps only somlod>0 (~somatic) events.
+      if (alc.hasVariant() && alc.maxSomlod() > opts.r2cMinSomlod) {
+        // writeToR2cDb binds values directly into prepared statements
+        // on the per-thread R2CDatabase — no string formatting, no
+        // intermediate gzip buffer.
+        alc.writeToR2cDb(*unit.r2c_db_, bam_header_);
+        wrote_any = true;
+      }
+    }
+    // Commit this batch. One transaction for the whole run kept every row in
+    // the write-ahead log until the last second: the log grew without bound
+    // (85 GB per thread on a 7-BAM genome), the run ended with hours of
+    // commit + checkpoint, and a killed run left an empty database.
+    if (wrote_any)
+      unit.r2c_db_->commit_and_begin();
+  }
+
   // write the weird reads
   if (sc.opts.dump_weird_reads) {
 
@@ -183,9 +230,8 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
 
       r->RemoveTag("RG");
       r->RemoveTag("PG");
-      bool ok = it->second->WriteRecord(*r);
-      if (!ok)
-	std::cerr << "...unable to write weird read record" << std::endl;
+      if (!it->second->WriteRecord(*r))
+	throw std::runtime_error("failed writing a record to the per-thread weird BAM (disk full?)");
     }
   }
 
@@ -209,9 +255,8 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
 	// write it
 	r->RemoveTag("RG");
 	r->RemoveTag("PG");
-	bool ok = it->second->WriteRecord(*r);
-	if (!ok)
-	  std::cerr << "...unable to write discordant read record" << std::endl;
+	if (!it->second->WriteRecord(*r))
+	  throw std::runtime_error("failed writing a record to the per-thread discordant BAM (disk full?)");
       }
     }
 
@@ -235,39 +280,8 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
 
       r->RemoveTag("RG");
       r->RemoveTag("PG");
-      bool ok = it->second->WriteRecord(*r);
-      if (!ok)
-	std::cerr << "...unable to write corrected read record" << std::endl;
-    }
-  }
-
-  // SvABA2.0 v4: per-thread r2c.db write path.
-  //
-  // Happens BEFORE writeMutex_ is acquired because unit.r2c_db_ is a
-  // thread-local SQLite handle (not shared across threads) — no
-  // coordination needed, and keeping the inserts out from under the
-  // shared mutex lets all N threads insert in parallel into their own
-  // .db files. Mirrors the per-thread BAM writes above, which also run
-  // outside the lock.
-  //
-  // Two gates: (1) opts.dump_alignments must be on; (2) unit.r2c_db_
-  // must actually be allocated. The second gate covers the
-  // build-without-sqlite case — SvabaThreadUnit's ctor checks
-  // R2CDatabase::available() before allocating, so the unique_ptr stays
-  // null and we silently skip r2c.db writes. (The user already got a
-  // one-line startup warning when --dump-reads was parsed.)
-  if (opts.dump_alignments && unit.r2c_db_) {
-    for (const auto& alc : unit.master_alc) {
-      // --r2c-min-somlod gate: keep r2c.db small by writing only contigs whose
-      // max breakpoint somlod (LO_s) is strictly above the threshold. Default
-      // -1e9 => everything passes (LO_s defaults to 0). `--r2c-min-somlod 0`
-      // keeps only somlod>0 (~somatic) events.
-      if (alc.hasVariant() && alc.maxSomlod() > opts.r2cMinSomlod) {
-        // writeToR2cDb binds values directly into prepared statements
-        // on the per-thread R2CDatabase — no string formatting, no
-        // intermediate gzip buffer.
-        alc.writeToR2cDb(*unit.r2c_db_, bam_header_);
-      }
+      if (!it->second->WriteRecord(*r))
+	throw std::runtime_error("failed writing a record to the per-thread corrected BAM (disk full?)");
     }
   }
 
@@ -289,8 +303,8 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
 
   // write contig alignments to BAM
   for (auto& i : unit.master_contigs) {
-    bool ok = b_contig_writer_.WriteRecord(*i);
-    assert(ok);
+    if (!b_contig_writer_.WriteRecord(*i))
+      throw std::runtime_error("failed writing to " + analysis_id_ + ".contigs.bam (disk full?)");
   }
 
   // breakpoints
@@ -330,36 +344,42 @@ void SvabaOutputWriter::writeUnit(svabaThreadUnit& unit,
 
   // runtime
   os_runtime_ << unit.ss.str();
+
+  // a text stream that has gone bad stays bad: stop here, not at the end
+  if (!os_allbps_)
+    throw std::runtime_error("failed writing to " + analysis_id_ + ".bps.txt.gz (disk full?)");
+  if (!os_discordant_)
+    throw std::runtime_error("failed writing to " + analysis_id_ + ".discordant.txt.gz (disk full?)");
+  if (!os_runtime_)
+    throw std::runtime_error("failed writing to " + analysis_id_ + ".runtime.txt (disk full?)");
 }
 
-void SvabaOutputWriter::close() {
+bool SvabaOutputWriter::close(std::string& failed) {
 
-  // SvABA2.0: alignments.txt.gz is gone entirely; r2c.txt.gz is per-thread
+  failed.clear();
+  auto bad = [&failed](const std::string& name) {
+    if (!failed.empty()) failed += ", ";
+    failed += name;
+  };
+
+  // SvABA2.0: alignments.txt.gz is gone entirely; r2c.db is per-thread
   // (closed in svabaThreadUnit's destructor). Nothing to close here for
   // those outputs.
+  //
+  // Most of a gzip stream is still in zlib's buffer until close, so a full
+  // disk often shows up only here: gzstream sets badbit when gzclose fails.
   os_allbps_.close();
+  if (!os_allbps_)
+    bad(analysis_id_ + ".bps.txt.gz");
   os_discordant_.close();
-  
-  // if (opts.dump_discordant_reads) {
-  //   if (!b_discordant_read_writer_.Close()) {
-  //     std::cerr << "Unable to close discordant read writer" << std::endl;
-  //   }
-  // }
-  
-  // if (opts.dump_weird_reads) {
-  //   if (!b_weird_read_writer_.Close()) {
-  //     std::cerr << "Unable to close weird read writer" << std::endl;
-  //   }
-  // }
-  
-  // if (opts.dump_corrected_reads) {
-  //   if (!b_corrected_read_writer_.Close()) {
-  //     std::cerr << "Unable to close corrected read writer" << std::endl;
-  //   }
-  // }
-  
-  if (!b_contig_writer_.Close()) {
-    std::cerr << "Unable to close contigs bam writer" << std::endl;
-  }
-  
+  if (!os_discordant_)
+    bad(analysis_id_ + ".discordant.txt.gz");
+  os_runtime_.close();
+  if (!os_runtime_)
+    bad(analysis_id_ + ".runtime.txt");
+
+  if (!b_contig_writer_.Close())
+    bad(analysis_id_ + ".contigs.bam");
+
+  return failed.empty();
 }

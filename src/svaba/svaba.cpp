@@ -19,7 +19,7 @@
 #include "SvabaGitVersion.h"   // generated: SVABA_GIT_HASH / DESCRIBE / DIRTY
 
 void runToVCF(int argc, char** argv);
-void runsvaba(int argc, char** argv);
+int  runsvaba(int argc, char** argv);
 void runRefilterBreakpoints(int argc, char** argv);
 void runPostprocess(int argc, char** argv);
 void runExtractPairs(int argc, char** argv);
@@ -83,7 +83,7 @@ int main(int argc, char* argv[]) {
     }
     else if (cmd == "run") {
         // strip off the run before passing to parser
-        return (runsvaba(argc - 1, argv + 1), EXIT_SUCCESS);
+        return runsvaba(argc - 1, argv + 1);
     }
     else if (cmd == "refilter") {
         return (runRefilterBreakpoints(argc - 1, argv + 1), EXIT_SUCCESS);

@@ -4,8 +4,10 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <atomic>
+#include <mutex>
 #include "SeqLib/BamRecord.h"
-//#include <atomic>
 
 #include "SeqLib/BWAIndex.h"
 #include "SeqLib/BamHeader.h"
@@ -67,12 +69,30 @@ class SvabaSharedConfig {
   SvabaSharedConfig& operator=(SvabaSharedConfig&&) = delete;
   
   size_t total_regions_to_process = 0;
-  size_t total_regions_done = 0;
+  // incremented by every worker thread at the start of a region
+  std::atomic<size_t> total_regions_done{0};
 
   struct timespec start;
 
-  // store which readgroups we already warned about
-  std::unordered_set<std::string> warned; 
+  // store which readgroups we already warned about. Shared by all worker
+  // threads: take warned_mtx for every read or insert.
+  std::unordered_set<std::string> warned;
+  std::mutex warned_mtx;
+
+  // First fatal error of the run, raised in a worker thread or while a
+  // per-thread output was closed. Once set, workers stop taking regions and
+  // `svaba run` exits non-zero without its completion banner.
+  std::atomic<bool> run_failed{false};
+  void fail(const std::string& what) {
+    std::lock_guard<std::mutex> lk(fail_mtx_);
+    if (fail_msg_.empty())
+      fail_msg_ = what;
+    run_failed.store(true);
+  }
+  std::string failMessage() {
+    std::lock_guard<std::mutex> lk(fail_mtx_);
+    return fail_msg_;
+  }
   
   SvabaLogger&          logger;
 
@@ -130,4 +150,8 @@ class SvabaSharedConfig {
   std::set<std::string> prefixes;
 
   std::string args = "svaba";
+
+ private:
+  std::mutex  fail_mtx_;
+  std::string fail_msg_;
 };

@@ -124,7 +124,7 @@ static bool hasAdapter(const svabaRead& r) {
 }
 //static const std::string REV_ADAPTER = "GCTCTTCCGATCT";
 
-svabaBamWalker::svabaBamWalker(SvabaSharedConfig& sc_) : sc(sc_) {}
+svabaBamWalker::svabaBamWalker(SvabaSharedConfig& sc_) : mr_(sc_.mr), sc(sc_) {}
 
 // somatic-safety net: stash a read excluded from assembly/r2c (adapter /
 // blacklist-self) so the post-assembly junction-kmer scan can still detect
@@ -359,7 +359,7 @@ SeqLib::GRC svabaBamWalker::readBam(svabaThreadUnit& unit) {
       "AFTER_TRIM corrected_len=" << s->CorrectedSeqLength());
 
     // this is the main rule check (clips, orientation, unmapped mate, etc.)
-    bool rule_pass = sc.mr.isValid(*s);
+    bool rule_pass = mr_.isValid(*s);
 
     // FR reads with large isize: per-RG discordant cutoff check.
     // This replaces the old ReadFilterCollection FR isize rule and uses
@@ -379,7 +379,7 @@ SeqLib::GRC svabaBamWalker::readBam(svabaThreadUnit& unit) {
 
     SVABA_READ_TRACE(s->Qname(),
       "RULE_CHECK rule_pass=" << rule_pass
-      << " mr_isValid="   << sc.mr.isValid(*s)
+      << " mr_isValid="   << mr_.isValid(*s)
       << " orient="       << static_cast<int>(s->PairOrientation())
       << " FR_enum="      << static_cast<int>(SeqLib::Orientation::FR)
       << " PairMapped="   << s->PairMappedFlag()
@@ -761,18 +761,23 @@ int svabaBamWalker::getIsizeCutoff(const std::string& RG) {
   const auto it = sc.bamStats.find(this->prefix_);
 
   if (it == sc.bamStats.end()) {
-    if (!sc.warned.count(this->prefix_)) {
-      sc.logger.log(true, true, "SBW: Can't find LearnBamParams for ", this->prefix_);
-      sc.warned.insert(this->prefix_);
+    bool first_time = false;
+    {
+      std::lock_guard<std::mutex> lk(sc.warned_mtx);
+      first_time = sc.warned.insert(this->prefix_).second;
     }
+    if (first_time)
+      sc.logger.log(true, true, "SBW: Can't find LearnBamParams for ", this->prefix_);
     isize_cutoff_per_rg[RG] = DEFAULT_ISIZE_THRESHOLD;
     return DEFAULT_ISIZE_THRESHOLD;
   }
 
   const auto rgg = it->second.bam_read_groups.find(RG);
   if (rgg == it->second.bam_read_groups.end()) {
-    if (!sc.warned.count(RG))
+    {
+      std::lock_guard<std::mutex> lk(sc.warned_mtx);
       sc.warned.insert(RG);
+    }
     isize_cutoff_per_rg[RG] = DEFAULT_ISIZE_THRESHOLD;
     return DEFAULT_ISIZE_THRESHOLD;
   }

@@ -453,6 +453,18 @@ void unlinkWalShm(const std::string& db_path) {
   ::unlink((db_path + "-shm").c_str());
 }
 
+// file name without its directory: what the merge log records for a source
+static std::string baseName(const std::string& path) {
+  const size_t k = path.find_last_of('/');
+  return k == std::string::npos ? path : path.substr(k + 1);
+}
+
+// Restartable: the target carries a merge log (R2CDatabase::begin_merge_log)
+// until every per-thread file is in, each source is listed in the same
+// transaction as its rows, and a source is deleted as soon as it is merged.
+// A postprocess that was killed mid-merge is picked up where it stopped:
+// before this, a rerun renamed the next thread file over the half-merged
+// target and silently lost everything merged so far.
 size_t mergeThreadR2cDbs(const std::string& id, int verbose) {
   if (!R2CDatabase::available()) {
     if (verbose >= 2)
@@ -465,43 +477,75 @@ size_t mergeThreadR2cDbs(const std::string& id, int verbose) {
 
   const std::string target = id + ".r2c.db";
 
-  // Single file — just rename. Also clean up any leftover sidecars from
-  // the per-thread run; SQLite will recreate them next time the .db is
-  // opened (and they don't carry data because the worker close()'d
-  // cleanly + checkpointed).
-  if (inputs.size() == 1) {
-    logLine("[merge] mv ", inputs[0], " -> ", target);
-    renameOrThrow(inputs[0], target);
-    unlinkWalShm(inputs[0]);   // orphans of the renamed file
-    unlinkWalShm(target);      // any pre-existing target sidecars
-    return 1;
-  }
-
   // Sort by thread index for deterministic output order. Doesn't affect
   // SQL semantics (no row order guarantees in INSERT-from-SELECT) but
   // makes log lines repeatable.
   sortByThreadIndex(inputs);
 
-  logLine("[merge] merging ", inputs.size(), " thread r2c.db files -> ", target);
+  // A target that still has its merge log is an earlier merge of these same
+  // thread files that did not finish: go on from it. A target without one is
+  // a finished database from an earlier run with this ID: replace it.
+  const bool resume = fileExists(target) && R2CDatabase::merge_in_progress(target);
+
+  size_t first = 0;   // first input still to be merged into the target
+  if (resume) {
+    logLine("[merge] ", target, " is an unfinished merge: resuming with ",
+            inputs.size(), " thread r2c.db file(s) left");
+  } else {
+    // out with the old target and, above all, its -wal: SQLite would replay
+    // a leftover write-ahead log into whatever file takes this name
+    ::unlink(target.c_str());
+    unlinkWalShm(target);
+
+    // Single file — just rename (atomic, so no merge log is needed). Also
+    // clean up any leftover sidecars from the per-thread run; SQLite will
+    // recreate them next time the .db is opened (and they don't carry data
+    // because the worker close()'d cleanly + checkpointed).
+    if (inputs.size() == 1) {
+      logLine("[merge] mv ", inputs[0], " -> ", target);
+      renameOrThrow(inputs[0], target);
+      unlinkWalShm(inputs[0]);   // orphans of the renamed file
+      return 1;
+    }
+
+    logLine("[merge] merging ", inputs.size(), " thread r2c.db files -> ", target);
+
+    // Promote the first input to the target path; the others are ATTACHed
+    // and copied in. Its merge log is written first, so the file is marked
+    // as an unfinished merge from the moment it has the target's name. The
+    // checkpoint leaves nothing in its -wal, which the rename does not move.
+    {
+      R2CDatabase first_db(inputs[0]);
+      first_db.begin_merge_log(baseName(inputs[0]));
+      first_db.checkpoint_truncate();
+      first_db.commit();
+      first_db.close();
+    }
+    renameOrThrow(inputs[0], target);
+    // The renamed file's old -wal/-shm siblings now point at a path that
+    // doesn't exist anymore. Drop them so SQLite starts fresh on `target`.
+    unlinkWalShm(inputs[0]);
+    first = 1;
+  }
+
   const auto t0 = std::chrono::steady_clock::now();
 
-  // Promote the first input to the target path. Subsequent inputs are
-  // ATTACHed and copied in. We don't open the base file via R2CDatabase's
-  // ctor — that would re-CREATE TABLE IF NOT EXISTS (harmless but
-  // wasteful) and re-set pragmas. Instead: rename, then open with
-  // R2CDatabase which begins a fresh transaction over the existing
-  // tables and runs merge_from() per remaining input.
-  renameOrThrow(inputs[0], target);
-  // The renamed file's old -wal/-shm siblings now point at a path that
-  // doesn't exist anymore. Drop them so SQLite starts fresh on `target`.
-  unlinkWalShm(inputs[0]);
-
+  // R2CDatabase's ctor re-runs CREATE TABLE IF NOT EXISTS (harmless) and
+  // begins a transaction over the existing tables; merge_from() then runs
+  // one transaction per input.
   R2CDatabase out(target);
-  for (size_t k = 1; k < inputs.size(); ++k) {
+  for (size_t k = first; k < inputs.size(); ++k) {
     if (verbose >= 2)
       logLine("[merge] r2c: attaching ", inputs[k]);
-    out.merge_from(inputs[k]);
+    if (!out.merge_from(inputs[k], baseName(inputs[k])))
+      logLine("[merge] r2c: ", inputs[k], " was merged before the earlier "
+              "postprocess stopped; removing it");
+    // its rows are committed in the target: the source can go now, which is
+    // also what keeps the disk need at one extra source, not all of them
+    ::unlink(inputs[k].c_str());
+    unlinkWalShm(inputs[k]);
   }
+  out.end_merge_log();
   // PRAGMA wal_checkpoint(TRUNCATE) forces all WAL frames into the main
   // .db and shrinks the WAL to zero bytes. Without this, on macOS the
   // -wal file sometimes persists at non-zero size after close even
@@ -510,14 +554,6 @@ size_t mergeThreadR2cDbs(const std::string& id, int verbose) {
   out.checkpoint_truncate();
   out.commit();
   out.close();
-
-  // Unlink the per-thread inputs we copied in (the first was renamed
-  // above). Also clean up their -wal/-shm sidecars so the working dir
-  // doesn't accumulate stale sqlite coordination files.
-  for (size_t k = 1; k < inputs.size(); ++k) {
-    ::unlink(inputs[k].c_str());
-    unlinkWalShm(inputs[k]);
-  }
 
   // Final cleanup of the merged target's sidecars. After
   // wal_checkpoint(TRUNCATE) + commit + close, both files are content-
@@ -530,6 +566,24 @@ size_t mergeThreadR2cDbs(const std::string& id, int verbose) {
   logLine("[merge] r2c: ", inputs.size(), " files -> ", target,
           " in ", std::fixed, std::setprecision(1), elapsed, "s");
   return inputs.size();
+}
+
+// A postprocess killed after the last source was merged but before the merge
+// log was dropped leaves a complete database that still looks unfinished.
+// With no thread files left there is nothing to copy: just drop the log.
+static void finishR2cMergeLog(const std::string& id) {
+  const std::string target = id + ".r2c.db";
+  if (!R2CDatabase::available() || !fileExists(target) ||
+      !R2CDatabase::merge_in_progress(target))
+    return;
+  logLine("[merge] ", target, ": all thread files were already merged; "
+          "closing the merge log");
+  R2CDatabase out(target);
+  out.end_merge_log();
+  out.checkpoint_truncate();
+  out.commit();
+  out.close();
+  unlinkWalShm(target);
 }
 
 // Run Phase 0: merge all per-thread outputs for all suffixes + r2c.
@@ -554,6 +608,8 @@ void runMergePhase(const std::string& id, int threads, int verbose) {
     if (!globPaths(pat).empty()) {
       mergeThreadR2cDbs(id, verbose);
       did_anything = true;
+    } else {
+      finishR2cMergeLog(id);
     }
   }
 

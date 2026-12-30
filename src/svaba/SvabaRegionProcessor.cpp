@@ -5,6 +5,7 @@ extern "C" {
 #include "fml.h"
 }
 #include <iomanip>  // For std::setw and std::right
+#include <stdexcept>
 #include <sstream>  // For std::ostringstream
 #include <chrono>
 #include <cstring>  // For memset
@@ -455,11 +456,13 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
 
   // count for this unit
   unit.processed_count++;
-  sc.total_regions_done++;
-  if (sc.total_regions_done % 1000 == 0) {
+  // this region's number in the run. The counter is shared by all workers, so
+  // take the value the increment returned and use that copy below.
+  const size_t regions_done = ++sc.total_regions_done;
+  if (regions_done % 1000 == 0) {
     std::ostringstream msg;
     msg << "...processing "
-	<< std::right << std::setw(5) << SeqLib::AddCommas(sc.total_regions_done)
+	<< std::right << std::setw(5) << SeqLib::AddCommas(regions_done)
 	<< " of "
 	<< std::right << std::setw(6) << SeqLib::AddCommas(sc.total_regions_to_process)
 	<< "  " << SeqLib::displayRuntime(sc.start)
@@ -510,8 +513,13 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   for (auto& [key, walker] : unit.walkers) {
     
     // Set regions based on command-line region or file-defined intervals
-    if (!region.IsEmpty())
-      walker->SetRegion(region);
+    if (!region.IsEmpty()) {
+      // false means the BAM or its index is not usable. Stop here with a
+      // message: going on would abort further down with no explanation.
+      if (!walker->SetRegion(region))
+	throw std::runtime_error("cannot read region " + region.ToString(sc.header) +
+				 " from the " + key + " BAM (file or index not readable)");
+    }
     else if (!sc.file_regions.empty())
       walker->SetRegions(sc.file_regions);
     // else: walk entire BAM (default)
@@ -2241,7 +2249,7 @@ bool SvabaRegionProcessor::process(const SeqLib::GenomicRegion& region,
   unit.flush();
     
   // display the run time
-  if (sc.total_regions_done % 1000 == 0) {
+  if (regions_done % 1000 == 0) {
     sc.logger.log(sc.opts.verbose > 0, true,
 		  svabaUtils::runTimeString(read_counts.first,
 					    read_counts.second,

@@ -96,6 +96,13 @@ public:
   // Commits the open transaction.
   void commit();
 
+  // Commits the open transaction and begins the next one. The per-thread
+  // writer calls this after every batch of contigs (SvabaOutputWriter::
+  // writeUnit), so rows reach the database file as the run goes: the
+  // write-ahead log stays small (SQLite checkpoints it at commit once it
+  // passes ~1000 pages) and a run that dies keeps what it had written.
+  void commit_and_begin();
+
   // Force any committed WAL frames into the main .db and truncate the
   // -wal file to zero bytes. Run before close() on a write-once
   // database (the postprocess merge target) so the on-disk .db is
@@ -106,16 +113,42 @@ public:
   // Merge another R2CDatabase file (path) into this one. Used by
   // postprocess to coalesce the per-thread .r2c.db files into the final
   // ${ID}.r2c.db. Implementation: ATTACH DATABASE the other file, INSERT
-  // INTO ... SELECT * FROM the attached tables, then DETACH. Caller is
-  // responsible for ensuring this database is in a transaction (the
-  // ctor begins one); merge_from does NOT commit, so multiple merges
-  // accumulate in a single fast transaction.
+  // INTO ... SELECT * FROM the attached tables, then DETACH. Each call is
+  // one transaction of its own (committed before the DETACH); a transaction
+  // is open again when it returns.
   //
   // Duplicate cnames in the contigs table are silently ignored
   // (INSERT OR IGNORE) — each contig is owned by one worker thread, so
   // duplicates only arise from accidental double-runs and dropping
   // them is safe.
-  void merge_from(const std::string& other_path);
+  //
+  // With a non-empty `log_name` the merge is recorded in the merge log
+  // (see begin_merge_log) in the same transaction as the copied rows, and a
+  // source whose name is already there is not copied again. Returns true
+  // when rows were copied, false when the source was skipped.
+  bool merge_from(const std::string& other_path,
+                  const std::string& log_name = std::string());
+
+  // ---- merge log: what makes the postprocess merge restartable ----
+  //
+  // While per-thread files are being merged, the target holds a table
+  // merge_sources(name) naming every file whose rows it already has. A
+  // source's name goes in with its rows, in one transaction, so after a
+  // kill each source is either wholly in the target and listed, or neither.
+  // The table is dropped when the merge is complete; a .r2c.db that still
+  // has it is a merge that did not finish.
+
+  // Create the merge log (if it is not there) and list `self_name`: this
+  // database's own rows count as merged. Called on the first per-thread
+  // file before it is renamed to the target path.
+  void begin_merge_log(const std::string& self_name);
+
+  // Drop the merge log: the merge is complete.
+  void end_merge_log();
+
+  // True iff `path` is an existing database that carries a merge log.
+  // False for a missing file, a finished database, or a no-sqlite build.
+  static bool merge_in_progress(const std::string& path);
 
   // Finalizes prepared statements and closes the database.
   // Safe to call multiple times.
@@ -123,6 +156,8 @@ public:
 
 private:
   void exec(const char* sql);
+  // true iff the query returns at least one row
+  bool has_row(const std::string& sql);
 
   sqlite3*      db_          = nullptr;
   sqlite3_stmt* stmt_contig_ = nullptr;

@@ -1213,12 +1213,29 @@ the ctor, closed in the dtor, gated on `opts.dump_alignments`).
 `SvabaOutputWriter::writeUnit` calls `alc.writeToR2cDb(...)`
 **before** `writeMutex_` is acquired — each thread has its own SQLite
 handle, so inserts run in parallel across all workers with no cross-
-thread locking. Postprocess merges the per-thread `.db` files via
+thread locking. It must also run before the dump-BAM blocks of `writeUnit`:
+those rename each read with `SetQname(UniqueName())`, and `writeToR2cDb`
+builds `UniqueName()` again (a doubled prefix, which also broke the
+`support` / `disc_bps` lookup, until Dec 2026). Postprocess merges the
+per-thread `.db` files via
 `R2CDatabase::merge_from()` (ATTACH the source as `src`, then
 `INSERT OR IGNORE INTO main.contigs SELECT * FROM src.contigs;
 INSERT INTO main.reads SELECT * FROM src.reads;`, then DETACH). The
 first input is renamed in-place to the target so most of the data is
 reused without copy.
+
+**Restartable merge (Dec 2026, `mergeThreadR2cDbs`).** With more than one
+input, a `merge_sources(name)` table is created in the first input before it
+is renamed to the target; each further source's file name is inserted there
+in the same transaction as its rows, and the source is unlinked as soon as
+that commits. The table is dropped when the last source is in. So: target
+with `merge_sources` = unfinished merge (postprocess resumes with the thread
+files left; a listed source that still exists is deleted, not merged twice);
+target without it = finished database (replaced when new thread files
+exist, as before). `R2CDatabase::merge_in_progress(path)` is the test.
+`svaba run` startup (`removeStaleThreadFiles` in `run_svaba.cpp`) deletes
+`ID.thread<N>.{r2c.db*,discordant.bam,corrected.bam,weird.bam}` of an earlier
+run with the same id, and a half-merged `ID.r2c.db`; never a finished one.
 
 Schema (built by `R2CDatabase::R2CDatabase()` in
 `src/svaba/R2CDatabase.cpp`):
@@ -1263,12 +1280,40 @@ r2c alignment is available; score columns are `0.0` in that case.
 SQL queries can filter via `WHERE r2c_cigar != ''` or
 `WHERE r2c_score > 0`.
 
-Performance: per-thread inserts run inside a single open transaction
-(committed in `svabaThreadUnit::clear`) with `journal_mode=WAL` and
-`synchronous=OFF`. This is faster than gzip-text emission was — the
+Performance: per-thread inserts run in one transaction per `writeUnit`
+batch (`commit_and_begin()` at the end of the r2c block; until Dec 2026 it
+was one transaction for the whole run: 85 GB WAL per thread on osteo7, a
+2.5 h commit + checkpoint tail, nothing durable on a crash) with
+`journal_mode=WAL` and `synchronous=OFF`. This is faster than gzip-text emission was — the
 TSV had to format a string for every row; SQLite binds primitives
 directly. On WGS data we measured ~1.7× speedup on the dump path
 end-to-end (build + write).
+
+## Exit status and worker failures (Dec 2026)
+
+`runsvaba` returns an int (`svaba.cpp` returns it): 1 after an option error,
+a failed startup check, a worker failure, or an output file that could not
+be written; 0 for `--help`, `--learn-only` and a complete run.
+- Startup order in `runSvabaImpl`: parse options,
+  `checkBamsIndexed` (every `-t`/`-n` BAM must have an index), BWA index,
+  header check, learning, (`--learn-only` returns here),
+  `removeStaleThreadFiles`, then `writer.init` -- output files are opened
+  only after everything that can fail at startup.
+- Workers (`threadpool.h`): the job loop is inside try/catch.
+  `workerFailed` -> `sc.fail(msg)` (first message kept, `sc.run_failed`
+  set); every worker then drains the queue without processing and skips its
+  final flush. `SvabaBatchWorkItem` prefixes the region to the message.
+  `svabaThreadUnit`'s destructor never throws (close errors go to `sc.fail`).
+- `SvabaOutputWriter`: a failed `WriteRecord` or a bad table stream throws;
+  `close(failed)` returns false and names the files (gzstream sets badbit
+  when `gzclose` fails, which is how a full disk shows on small outputs).
+- Shared state touched by workers: `sc.warned` under `sc.warned_mtx`
+  (`getIsizeCutoff`; every worker inserts at once when reads carry a read
+  group learning did not sample -- the leading candidate for the Dec 2026
+  `3d4a421` segfault), `sc.total_regions_done` atomic, read filter copied
+  per walker (`svabaBamWalker::mr_`; `ReadFilterCollection::isValid`
+  increments counters). TSan on a two-read-group test BAM: 12 races before,
+  0 after.
 
 ## Blacklist-aware region pruning
 

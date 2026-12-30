@@ -28,7 +28,9 @@ public:
   void writeUnit(svabaThreadUnit& unit,
 		 SvabaSharedConfig& sc);
 
-  void close();
+  // Close the shared outputs. Returns false when any of them could not be
+  // written completely; `failed` then names those files.
+  bool close(std::string& failed);
   
 private:
 
@@ -55,6 +57,7 @@ private:
   SeqLib::BamWriter   b_corrected_read_writer_;  
   
   SeqLib::BamHeader bam_header_;
+  std::string         analysis_id_;
   bool                disc_cluster_only_ = false;
 };
 
